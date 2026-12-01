@@ -9,7 +9,9 @@ use crate::error::LockResultExt;
 use crate::sync::Mutex;
 use crate::transaction_tracker::TransactionId;
 use crate::transactions::{AllocatorStateKey, AllocatorStateTree, AllocatorStateTreeMut};
-use crate::tree_store::btree_base::{BtreeHeader, Checksum};
+use crate::tree_store::btree_base::{
+    BtreeHeader, Checksum, LEAF, SHARING_LEAF, verify_page_checksum,
+};
 use crate::tree_store::page_store::active_transactions;
 use crate::tree_store::page_store::base::{MAX_PAGE_INDEX, PageHint};
 use crate::tree_store::page_store::buddy_allocator::BuddyAllocator;
@@ -113,6 +115,25 @@ impl PageResolver {
 
     pub(crate) fn get_page(&self, page_number: PageNumber, hint: PageHint) -> Result<PageImpl> {
         self.mem.get_page(page_number, hint)
+    }
+
+    // See `TransactionalMemory::get_checked_page`
+    #[inline]
+    pub(crate) fn get_checked_page(
+        &self,
+        page_number: PageNumber,
+        expected: Checksum,
+        fixed_key_size: Option<usize>,
+        fixed_value_size: Option<usize>,
+        hint: PageHint,
+    ) -> Result<PageImpl> {
+        self.mem.get_checked_page(
+            page_number,
+            expected,
+            fixed_key_size,
+            fixed_value_size,
+            hint,
+        )
     }
 
     pub(crate) fn count_allocated_pages(&self) -> Result<u64> {
@@ -286,10 +307,30 @@ impl PageAllocator {
         self.mem.get_page(page_number, hint)
     }
 
+    // See `TransactionalMemory::get_checked_page`
+    #[inline]
+    pub(crate) fn get_checked_page(
+        &self,
+        page_number: PageNumber,
+        expected: Checksum,
+        fixed_key_size: Option<usize>,
+        fixed_value_size: Option<usize>,
+    ) -> Result<PageImpl> {
+        self.mem.get_checked_page(
+            page_number,
+            expected,
+            fixed_key_size,
+            fixed_value_size,
+            PageHint::None,
+        )
+    }
+
+    #[inline]
     pub(crate) fn get_page_mut<'a>(&self, page_number: PageNumber) -> Result<PageMut<'a>> {
         self.mem.get_page_mut(page_number)
     }
 
+    #[inline]
     pub(crate) fn get_page_size(&self) -> usize {
         self.mem.get_page_size()
     }
@@ -1930,7 +1971,45 @@ impl TransactionalMemory {
         Ok(())
     }
 
+    // Checks each tree page read from the file against its stored checksum. Set before the open
+    // reads any page.
+    pub(crate) fn set_verify_on_read(&self, verify: bool) {
+        self.storage.set_verify_on_read(verify);
+    }
+
     pub(crate) fn get_page(&self, page_number: PageNumber, hint: PageHint) -> Result<PageImpl> {
+        self.read_page(page_number, hint, None::<fn(&[u8]) -> Result>)
+    }
+
+    // Returns the page. `expected` is the checksum that its parent page, or the root of its tree,
+    // holds for it. With verify_on_read set, a page read from the file, rather than found in a
+    // cache, must match it, or it is refused as corrupted. Otherwise this is `get_page`.
+    pub(crate) fn get_checked_page(
+        &self,
+        page_number: PageNumber,
+        expected: Checksum,
+        fixed_key_size: Option<usize>,
+        fixed_value_size: Option<usize>,
+        hint: PageHint,
+    ) -> Result<PageImpl> {
+        let check = |memory: &[u8]| {
+            verify_page_checksum(
+                memory,
+                page_number,
+                expected,
+                fixed_key_size,
+                fixed_value_size,
+            )
+        };
+        self.read_page(page_number, hint, Some(check))
+    }
+
+    fn read_page(
+        &self,
+        page_number: PageNumber,
+        hint: PageHint,
+        check: Option<impl FnOnce(&[u8]) -> Result>,
+    ) -> Result<PageImpl> {
         Self::check_page_order(page_number)?;
         let range = page_number.address_range(
             self.page_size.into(),
@@ -1939,7 +2018,10 @@ impl TransactionalMemory {
             self.page_size,
         );
         let len: usize = (range.end - range.start).try_into().unwrap();
-        let mem = self.storage.read(range.start, len, hint)?;
+        let mem = match check {
+            Some(_) => self.storage.read_checked(range.start, len, hint, check)?,
+            None => self.storage.read(range.start, len, hint)?,
+        };
 
         // We must not retrieve an immutable reference to a page which already has a mutable ref to it
         #[cfg(debug_assertions)]

@@ -1741,6 +1741,7 @@ impl Database {
         let RepairConfig {
             check_integrity: check_integrity_on_open,
             callback: repair_callback,
+            verify_on_read,
         } = repair;
         #[cfg(feature = "logging")]
         let file_path = format!("{:?}", &file);
@@ -2295,10 +2296,12 @@ pub enum CompactionMode {
     Maximum,
 }
 
-// How an open treats a file that needs a repair, or is asked for one
+// How an open treats a file that needs a repair, or is asked for one, and whether it checks
+// each page it reads
 struct RepairConfig<'a> {
     check_integrity: bool,
     callback: &'a (dyn Fn(&mut RepairSession) + 'static),
+    verify_on_read: bool,
 }
 
 /// Configuration builder of a redb [Database].
@@ -2308,6 +2311,7 @@ pub struct Builder {
     cache_size: usize,
     concurrency_mode: ConcurrencyMode,
     check_integrity_on_open: bool,
+    verify_on_read: bool,
     repair_callback: Box<dyn Fn(&mut RepairSession)>,
 }
 
@@ -2328,6 +2332,7 @@ impl Builder {
             concurrency_mode: ConcurrencyMode::ExclusiveWriter,
             cache_size: 1024 * 1024 * 1024,
             check_integrity_on_open: false,
+            verify_on_read: false,
             repair_callback: Box::new(|_| {}),
         }
     }
@@ -2364,6 +2369,14 @@ impl Builder {
     /// Set the amount of memory (in bytes) used for caching data
     pub fn set_cache_size(&mut self, bytes: usize) -> &mut Self {
         self.cache_size = bytes;
+        self
+    }
+
+    /// Check each table page read from the file against the checksum stored for it, and refuse it
+    /// with [`StorageError::Corrupted`] when they differ. A page that was not checked when it was
+    /// read is then not kept in the cache. Defaults to `false`.
+    pub fn set_verify_on_read(&mut self, verify: bool) -> &mut Self {
+        self.verify_on_read = verify;
         self
     }
 
@@ -2418,6 +2431,7 @@ impl Builder {
             RepairConfig {
                 check_integrity: self.check_integrity_on_open,
                 callback: &self.repair_callback,
+                verify_on_read: self.verify_on_read,
             },
         )
     }
@@ -2437,6 +2451,7 @@ impl Builder {
             RepairConfig {
                 check_integrity: self.check_integrity_on_open,
                 callback: &self.repair_callback,
+                verify_on_read: self.verify_on_read,
             },
         )
     }
@@ -2491,6 +2506,7 @@ impl Builder {
             RepairConfig {
                 check_integrity: self.check_integrity_on_open,
                 callback: &self.repair_callback,
+                verify_on_read: self.verify_on_read,
             },
         )
     }

@@ -208,7 +208,8 @@ pub(super) fn relocate_subtrees(
     freed_pages: Arc<Mutex<Vec<PageNumber>>>,
     relocation_map: &PageNumberHashMap<PageNumber>,
 ) -> Result<(PageNumber, Checksum)> {
-    let old_page = page_allocator.get_page(root.0, PageHint::None)?;
+    let collection_size = UntypedDynamicCollection::fixed_width_with(value_size);
+    let old_page = page_allocator.get_checked_page(root.0, root.1, key_size, collection_size)?;
     let mut new_page = if let Some(new_page_number) = relocation_map.get(&root.0) {
         page_allocator.get_page_mut(*new_page_number)?
     } else {

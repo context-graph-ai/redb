@@ -285,7 +285,7 @@ impl UntypedBtreeMut {
     ) -> Result<bool> {
         if let Some(root) = self.get_root()
             && let Some((new_root, new_checksum)) =
-                self.relocate_helper(root.root, relocation_map)?
+                self.relocate_helper(root.root, root.checksum, relocation_map)?
         {
             self.root = Some(BtreeHeader::new(new_root, new_checksum, root.length));
             return Ok(true);
@@ -297,9 +297,15 @@ impl UntypedBtreeMut {
     fn relocate_helper(
         &mut self,
         page_number: PageNumber,
+        checksum: Checksum,
         relocation_map: &PageNumberHashMap<PageNumber>,
     ) -> Result<Option<(PageNumber, Checksum)>> {
-        let old_page = self.page_allocator.get_page(page_number, PageHint::None)?;
+        let old_page = self.page_allocator.get_checked_page(
+            page_number,
+            checksum,
+            self.key_width,
+            self.value_width,
+        )?;
         let mut new_page = if let Some(new_page_number) = relocation_map.get(&page_number) {
             self.page_allocator.get_page_mut(*new_page_number)?
         } else {
@@ -317,8 +323,9 @@ impl UntypedBtreeMut {
                 let mut mutator = BranchMutator::new(new_page.memory_mut());
                 for i in 0..accessor.count_children() {
                     let child = accessor.child_page(i).unwrap();
+                    let checksum = accessor.child_checksum(i).unwrap();
                     if let Some((new_child, new_checksum)) =
-                        self.relocate_helper(child, relocation_map)?
+                        self.relocate_helper(child, checksum, relocation_map)?
                     {
                         mutator.write_child_page(i, new_child, new_checksum);
                     }
@@ -603,7 +610,12 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
                 let mut new_page = self
                     .page_allocator
                     .allocate(required, &self.allocated_pages)?;
-                let old_page = self.page_allocator.get_page(root.root, PageHint::None)?;
+                let old_page = self.page_allocator.get_checked_page(
+                    root.root,
+                    root.checksum,
+                    K::fixed_width(),
+                    V::fixed_width(),
+                )?;
                 new_page.memory_mut().copy_from_slice(old_page.memory());
                 drop(old_page);
                 freed_pages.push(root.root);
@@ -647,9 +659,11 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
                 }
             }
             BRANCH => {
-                let (child_index, child_page) = {
+                let (child_index, child_page, child_checksum) = {
                     let accessor = BranchAccessor::new(&page, K::fixed_width());
-                    accessor.child_for_key::<K>(query)
+                    let (child_index, child_page) = accessor.child_for_key::<K>(query);
+                    let child_checksum = accessor.child_checksum(child_index).unwrap();
+                    (child_index, child_page, child_checksum)
                 };
                 let child_page_mut = if self.page_allocator.uncommitted(child_page) {
                     self.page_allocator.get_page_mut(child_page)?
@@ -662,8 +676,12 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
                     let mut new_page = self
                         .page_allocator
                         .allocate(required, &self.allocated_pages)?;
-                    let old_child_page =
-                        self.page_allocator.get_page(child_page, PageHint::None)?;
+                    let old_child_page = self.page_allocator.get_checked_page(
+                        child_page,
+                        child_checksum,
+                        K::fixed_width(),
+                        V::fixed_width(),
+                    )?;
                     new_page
                         .memory_mut()
                         .copy_from_slice(old_child_page.memory());
@@ -862,7 +880,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
     }
 
     pub(crate) fn len(&self) -> Result<u64> {
-        self.read_tree()?.len()
+        Ok(self.root.map_or(0, |x| x.length))
     }
 }
 
@@ -1023,7 +1041,13 @@ impl<K: Key, V: Value> Btree<K, V> {
         mem: PageResolver,
     ) -> Result<Self> {
         let cached_root = if let Some(header) = root {
-            Some(mem.get_page(header.root, hint)?)
+            Some(mem.get_checked_page(
+                header.root,
+                header.checksum,
+                K::fixed_width(),
+                V::fixed_width(),
+                hint,
+            )?)
         } else {
             None
         };
@@ -1089,13 +1113,24 @@ impl<K: Key, V: Value> Btree<K, V> {
         }
     }
 
+    // Child `n` of the branch, checked against the checksum the branch holds for it
+    fn get_child(&self, branch: &BranchAccessor<'_, PageImpl>, n: usize) -> Result<PageImpl> {
+        self.mem.get_checked_page(
+            branch.child_page(n).unwrap(),
+            branch.child_checksum(n).unwrap(),
+            K::fixed_width(),
+            V::fixed_width(),
+            self.hint,
+        )
+    }
+
     // Returns the value for the queried key, if present
     fn get_helper(&self, page: &PageImpl, query: &[u8]) -> Result<Option<AccessGuard<'static, V>>> {
         let mut descended: Option<PageImpl> = None;
         for _ in 0..MAX_BTREE_DEPTH {
             let page = descended.as_ref().unwrap_or(page);
             let child_page = match page.memory()[0] {
-                LEAF => {
+                t if t & 0x7f == LEAF => {
                     let accessor =
                         LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
                     return Ok(accessor.find_key::<K>(query).map(|entry_index| {
@@ -1105,11 +1140,11 @@ impl<K: Key, V: Value> Btree<K, V> {
                 }
                 BRANCH => {
                     let accessor = BranchAccessor::new(page, K::fixed_width());
-                    accessor.child_for_key::<K>(query).1
+                    self.get_child(&accessor, accessor.child_for_key::<K>(query).0)?
                 }
                 _ => unreachable!(),
             };
-            descended = Some(self.mem.get_page(child_page, self.hint)?);
+            descended = Some(child_page);
         }
         Err(StorageError::Corrupted(
             "Btree exceeded maximum depth".to_string(),
@@ -1150,8 +1185,7 @@ impl<K: Key, V: Value> Btree<K, V> {
             }
             BRANCH => {
                 let accessor = BranchAccessor::new(&page, K::fixed_width());
-                let child_page = accessor.child_page(0).unwrap();
-                self.first_helper(self.mem.get_page(child_page, self.hint)?, depth + 1)
+                self.first_helper(self.get_child(&accessor, 0)?, depth + 1)
             }
             _ => unreachable!(),
         }
@@ -1190,8 +1224,8 @@ impl<K: Key, V: Value> Btree<K, V> {
             }
             BRANCH => {
                 let accessor = BranchAccessor::new(&page, K::fixed_width());
-                let child_page = accessor.child_page(accessor.count_children() - 1).unwrap();
-                self.last_helper(self.mem.get_page(child_page, self.hint)?, depth + 1)
+                let last = accessor.count_children() - 1;
+                self.last_helper(self.get_child(&accessor, last)?, depth + 1)
             }
             _ => unreachable!(),
         }
@@ -1201,12 +1235,7 @@ impl<K: Key, V: Value> Btree<K, V> {
         &self,
         range: &'_ T,
     ) -> Result<BtreeCursorRange<K, V>> {
-        BtreeCursorRange::new(
-            range,
-            self.root.map(|x| x.root),
-            self.mem.clone(),
-            self.hint,
-        )
+        BtreeCursorRange::new(range, self.root, self.mem.clone(), self.hint)
     }
 
     pub(crate) fn range_bounds(
@@ -1217,7 +1246,7 @@ impl<K: Key, V: Value> Btree<K, V> {
         BtreeCursorRange::from_bounds(
             lower_bound,
             upper_bound,
-            self.root.map(|x| x.root),
+            self.root,
             self.mem.clone(),
             self.hint,
         )

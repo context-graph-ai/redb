@@ -121,6 +121,16 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         }
     }
 
+    // Child `n` of the branch, checked against the checksum the branch holds for it
+    fn get_child<T: Page>(&self, branch: &BranchAccessor<'_, T>, n: usize) -> Result<PageImpl> {
+        self.page_allocator.get_checked_page(
+            branch.child_page(n).unwrap(),
+            branch.child_checksum(n).unwrap(),
+            K::fixed_width(),
+            V::fixed_width(),
+        )
+    }
+
     fn conditional_free(&mut self, page_number: PageNumber) {
         self.page_allocator
             .conditional_free(page_number, self.allocated, self.freed);
@@ -138,11 +148,18 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         allow_in_place: bool,
     ) -> Result<Option<AccessGuard<'a, V>>> {
         if let Some(BtreeHeader {
-            root: p, length, ..
+            root: p,
+            checksum,
+            length,
         }) = *self.root
         {
             let (deletion_result, found) = self.delete_helper(
-                self.page_allocator.get_page(p, PageHint::None)?,
+                self.page_allocator.get_checked_page(
+                    p,
+                    checksum,
+                    K::fixed_width(),
+                    V::fixed_width(),
+                )?,
                 key,
                 allow_in_place,
             )?;
@@ -295,9 +312,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                     replaced_children.start - 1
                 };
                 if neighbor_index < old_children {
-                    let page = self
-                        .page_allocator
-                        .get_page(accessor.child_page(neighbor_index).unwrap(), PageHint::None)?;
+                    let page = self.get_child(&accessor, neighbor_index)?;
                     let neighbor =
                         LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
                     if !is_single_large_value(&neighbor, self.page_allocator.get_page_size()) {
@@ -671,7 +686,12 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         }) = *self.root
         {
             let result = self.insert_helper(
-                self.page_allocator.get_page(p, PageHint::None)?,
+                self.page_allocator.get_checked_page(
+                    p,
+                    checksum,
+                    K::fixed_width(),
+                    V::fixed_width(),
+                )?,
                 checksum,
                 K::as_bytes(key).as_ref(),
                 V::as_bytes(value).as_ref(),
@@ -1014,7 +1034,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 let (child_index, child_page) = accessor.child_for_key::<K>(key);
                 let child_checksum = accessor.child_checksum(child_index).unwrap();
                 let sub_result = self.insert_helper(
-                    self.page_allocator.get_page(child_page, PageHint::None)?,
+                    self.get_child(&accessor, child_index)?,
                     child_checksum,
                     key,
                     value,
@@ -1550,9 +1570,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
 
                 let merge_with = if child_index == 0 { 1 } else { child_index - 1 };
                 assert!(merge_with < accessor.count_children());
-                let merge_with_page = self
-                    .page_allocator
-                    .get_page(accessor.child_page(merge_with).unwrap(), PageHint::None)?;
+                let merge_with_page = self.get_child(&accessor, merge_with)?;
                 let merge_with_accessor =
                     LeafAccessor::new(merge_with_page.memory(), K::fixed_width(), V::fixed_width());
 
@@ -1651,9 +1669,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
             }
             DeletedBranch(only_grandchild, grandchild_checksum) => {
                 let merge_with = if child_index == 0 { 1 } else { child_index - 1 };
-                let merge_with_page = self
-                    .page_allocator
-                    .get_page(accessor.child_page(merge_with).unwrap(), PageHint::None)?;
+                let merge_with_page = self.get_child(&accessor, merge_with)?;
                 let merge_with_accessor = BranchAccessor::new(&merge_with_page, K::fixed_width());
                 assert!(merge_with < accessor.count_children());
                 for i in 0..accessor.count_children() {
@@ -1714,9 +1730,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 keys: partial_keys,
             } => {
                 let merge_with = if child_index == 0 { 1 } else { child_index - 1 };
-                let merge_with_page = self
-                    .page_allocator
-                    .get_page(accessor.child_page(merge_with).unwrap(), PageHint::None)?;
+                let merge_with_page = self.get_child(&accessor, merge_with)?;
                 let merge_with_accessor = BranchAccessor::new(&merge_with_page, K::fixed_width());
                 assert!(merge_with < accessor.count_children());
                 for i in 0..accessor.count_children() {

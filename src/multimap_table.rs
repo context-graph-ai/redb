@@ -184,7 +184,7 @@ impl<'a, V: Key + 'static> MultimapValue<'a, V> {
                 Self::new_inline(leaf_iter, guard)
             }
             SubtreeV2 => {
-                let root = collection.value().as_subtree().root;
+                let root = collection.value().as_subtree();
                 Self::new_subtree(
                     BtreeCursorRange::new::<RangeFull, &V::SelfType<'_>>(
                         &(..),
@@ -215,7 +215,7 @@ impl<'a, V: Key + 'static> MultimapValue<'a, V> {
                 Self::new_inline(leaf_iter, guard)
             }
             SubtreeV2 => {
-                let root = collection.value().as_subtree().root;
+                let root = collection.value().as_subtree();
                 let inner = BtreeCursorRange::new::<RangeFull, &V::SelfType<'_>>(
                     &(..),
                     Some(root),

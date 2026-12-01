@@ -17,6 +17,8 @@ use core::ops::Range;
 
 pub(crate) const LEAF: u8 = 1;
 pub(crate) const BRANCH: u8 = 2;
+// A leaf keeping once its keys' shared leading bytes: redb stops at it instead of misreading them
+pub(crate) const SHARING_LEAF: u8 = 0x81;
 
 // The page type byte as read from disk. Traversals that may run on pages whose checksum has not
 // been verified decode it with this, so a corrupt byte is reported rather than hit as unreachable.
@@ -131,6 +133,49 @@ pub(super) fn branch_checksum<T: Page>(
         )))
     } else {
         Ok(xxh3_checksum(&page.memory()[..end]))
+    }
+}
+
+// Checks the bytes of a page, as read from the file, against the checksum that its parent page or
+// the root of its tree holds for it. A page written since the last commit has no checksum yet.
+pub(super) fn verify_page_checksum(
+    memory: &[u8],
+    page_number: PageNumber,
+    expected: Checksum,
+    fixed_key_size: Option<usize>,
+    fixed_value_size: Option<usize>,
+) -> Result {
+    struct FilePage<'a>(&'a [u8], PageNumber);
+
+    impl Page for FilePage<'_> {
+        fn memory(&self) -> &[u8] {
+            self.0
+        }
+
+        fn get_page_number(&self) -> PageNumber {
+            self.1
+        }
+    }
+
+    if expected == DEFERRED {
+        return Ok(());
+    }
+    let page = FilePage(memory, page_number);
+    let computed = match memory[0] {
+        LEAF | SHARING_LEAF => leaf_checksum(&page, fixed_key_size, fixed_value_size)?,
+        BRANCH => branch_checksum(&page, fixed_key_size)?,
+        page_type => {
+            return Err(StorageError::Corrupted(format!(
+                "Page {page_number:?} corrupted. Unknown page type {page_type}"
+            )));
+        }
+    };
+    if computed == expected {
+        Ok(())
+    } else {
+        Err(StorageError::Corrupted(format!(
+            "Page {page_number:?} corrupted. Its checksum does not match the one stored for it"
+        )))
     }
 }
 

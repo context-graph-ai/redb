@@ -384,6 +384,10 @@ pub(super) struct PagedCachedFile {
     // cannot observe them: pages are copy-on-write, and a freed offset is only reallocated once
     // no live read transaction can reference it.
     committed_pages_buffered: AtomicBool,
+    // Set before the database is opened. While set, data read from the file without a check is
+    // not cached, so the read cache only holds data that passed a check or was written through
+    // this file, and an unchecked read never leaves a damaged page for a checked read to trust.
+    verify_on_read: AtomicBool,
     max_cache_size: usize,
     // Rotates the starting stripe for read-cache eviction
     next_eviction_stripe: AtomicUsize,
@@ -425,6 +429,7 @@ impl PagedCachedFile {
             read_cache_transaction_id: Mutex::new(None),
             write_buffer_bytes: AtomicUsize::new(0),
             committed_pages_buffered: AtomicBool::new(false),
+            verify_on_read: AtomicBool::new(false),
             max_cache_size,
             next_eviction_stripe: AtomicUsize::new(0),
             #[cfg(feature = "cache_metrics")]
@@ -774,9 +779,25 @@ impl PagedCachedFile {
         Ok(arc)
     }
 
+    pub(super) fn set_verify_on_read(&self, verify: bool) {
+        self.verify_on_read.store(verify, Ordering::Release);
+    }
+
     // Read with caching. Caller must not read overlapping ranges without first calling invalidate_cache().
     // Doing so will not cause UB, but is a logic error.
     pub(super) fn read(&self, offset: u64, len: usize, hint: PageHint) -> Result<Arc<[u8]>> {
+        self.read_checked(offset, len, hint, None::<fn(&[u8]) -> Result>)
+    }
+
+    // Like `read`, but while verify_on_read is set, data that is read from the file must pass
+    // `check` to be returned and cached, and data read without a check is not cached
+    pub(super) fn read_checked(
+        &self,
+        offset: u64,
+        len: usize,
+        hint: PageHint,
+        check: Option<impl FnOnce(&[u8]) -> Result>,
+    ) -> Result<Arc<[u8]>> {
         debug_assert_eq!(0, offset % self.page_size);
         // Before the hit counter: see cache_stats()
         #[cfg(feature = "cache_metrics")]
@@ -839,6 +860,12 @@ impl PagedCachedFile {
         }
 
         let buffer = self.read_direct_into_arc(offset, len)?;
+        if self.verify_on_read.load(Ordering::Acquire) {
+            let Some(check) = check else {
+                return Ok(buffer);
+            };
+            check(&buffer)?;
+        }
 
         // Pages a non-durable commit left in the write buffer would otherwise hold up to half the
         // cache until the next durable commit. They can always be written out, so reclaim their

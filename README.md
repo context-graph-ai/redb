@@ -14,10 +14,26 @@ other builds").
 
 ## What a program gets
 
+- Damage to a page is reported as damage, not trusted.
 - The file grows in small steps. This is always on. Once its usable bytes pass 1 MiB, the file grows
   by a sixteenth of them, and never by less than twice the allocation that needed the room. Upstream
   doubles the file while it has one region, and adds a whole region at a time after that. A file
   under 1 MiB still doubles, and a region is still filled before the next one is started.
+## Checking pages when they are read
+
+Promise: damage is reported as damage.
+
+- `Builder::set_verify_on_read(true)` is new. Each tree page read from the file is checked, before it
+  is cached or returned, against the checksum that its parent page or the root of its tree holds for
+  it. A mismatch is `StorageError::Corrupted`. Data read from the file without such a check is not
+  kept in the page cache while this is on, so the cache holds only pages that were checked or that
+  were written through the same handle. Upstream compares these checksums only during repair.
+- Page copies made while a tree is changed and while its pages are moved are checked the same way.
+
+Switched on by: `set_verify_on_read(true)`. It defaults to `false`, and then reads are as upstream's.
+It applies to `open_beside_writer_with_backend` and to read-only opens as well as to writing opens.
+It is an opt-in option on the builder and changes nothing for a program that does not call it.
+
 Bytes 3840 to 4095 of page 0 are contextdb's. The header ends at byte 320 and the first region starts
 at the page size, 4096 by default; this fork never writes or reads the bytes between, and contextdb
 keeps its store format lines there.

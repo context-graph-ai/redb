@@ -5,6 +5,7 @@
 Base: redb 5.0.0 (tag `v5.0.0`).
 
 Changes, each described in the README section of the same name:
+- Checking pages when they are read
 # redb - Changelog
 
 ## 5.0.0 - 2026-11-18
