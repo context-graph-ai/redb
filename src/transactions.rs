@@ -1512,6 +1512,20 @@ impl WriteTransaction {
         self.post_commit_free = PostCommitFree::Disabled;
     }
 
+    /// Leaves at least `pages` newly allocated pages free for later work in this transaction.
+    pub fn reserve(&mut self, pages: usize) -> Result<()> {
+        let allocator = self.page_allocator();
+        let mut reserved = Vec::with_capacity(pages);
+        for _ in 0..pages {
+            let page = allocator.allocate(allocator.get_page_size(), &PageTracker::ignore())?;
+            reserved.push(page.get_page_number());
+        }
+        for page in reserved {
+            allocator.free_if_uncommitted(page, &PageTracker::ignore());
+        }
+        Ok(())
+    }
+
     /// Open the given table
     ///
     /// The table will be created if it does not exist

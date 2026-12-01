@@ -290,9 +290,9 @@ impl TableTreeMut {
 
     pub(crate) fn clear_root_updates_and_close(&mut self) {
         self.pending_table_updates.clear();
-        // This returns no error, so a poisoned tracker panics here as it did when the caller
-        // locked it directly
-        self.allocated_pages.close().unwrap();
+        // A commit refused after its tables were written has closed the tracker already. This
+        // returns no error, so a poisoned tracker panics here as it did when the caller locked it
+        self.allocated_pages.disable();
     }
 
     pub(crate) fn flush_and_close(

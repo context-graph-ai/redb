@@ -720,6 +720,8 @@ pub(crate) struct TransactionalMemory {
     needs_repair: AtomicBool,
     concurrency_mode: ConcurrencyMode,
     read_only: bool,
+    // The length the file may grow to; `u64::MAX` when no limit is set
+    pub(crate) file_size_limit: Mutex<u64>,
     // Held for the duration of every header file lock. Ensures in-process threads do not overlap
     // acquiring the lock. Because it's an OFD lock on a single FD, only one may take it at a time.
     // TODO: This could probably be optimized, so that multiple threads can read at once, by making
@@ -1315,6 +1317,7 @@ impl TransactionalMemory {
             needs_repair: AtomicBool::new(false),
             concurrency_mode,
             read_only,
+            file_size_limit: Mutex::new(u64::MAX),
             in_process_header_lock,
             scan_from: Mutex::new(0),
             writer_lock,
@@ -2327,8 +2330,7 @@ impl TransactionalMemory {
         {
             page_number
         } else {
-            self.grow(&mut state, required_order)?;
-            Self::allocate_helper_retry(&mut state, required_order, lowest)?.unwrap()
+            self.grow(&mut state, required_order, lowest)?
         };
 
         #[cfg(debug_assertions)]
@@ -2466,7 +2468,12 @@ impl TransactionalMemory {
         Ok(shrunk)
     }
 
-    fn grow(&self, state: &mut InMemoryState, required_order_allocation: u8) -> Result<()> {
+    fn grow(
+        &self,
+        state: &mut InMemoryState,
+        required_order_allocation: u8,
+        lowest: bool,
+    ) -> Result<PageNumber> {
         let layout = state.header.layout();
         let required_growth =
             2u64.pow(required_order_allocation.into()) * u64::from(state.header.page_size());
@@ -2504,7 +2511,7 @@ impl TransactionalMemory {
         } else {
             usable + step
         };
-        let new_layout = DatabaseLayout::calculate(
+        let mut new_layout = DatabaseLayout::calculate(
             next_desired_size,
             state.header.layout().full_region_layout().num_pages(),
             state
@@ -2514,9 +2521,44 @@ impl TransactionalMemory {
                 .get_header_pages(),
             self.page_size,
         );
+        let limit = *self.file_size_limit.lock().or_poisoned()?;
+        if new_layout.len() > limit {
+            new_layout = DatabaseLayout::recalculate(
+                limit.max(layout.len()),
+                layout.full_region_layout().get_header_pages(),
+                layout.full_region_layout().num_pages(),
+                self.page_size,
+            );
+        }
+        let no_room = || -> Result<PageNumber> {
+            let refused = crate::FileSizeLimit(self.storage.raw_file_len()?, limit);
+            #[cfg(feature = "std")]
+            let refused = StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                refused,
+            ));
+            #[cfg(not(feature = "std"))]
+            let refused = StorageError::Backend(Box::new(refused));
+            Err(refused)
+        };
+        // The larger layout must hold a free block of the size asked for, not only that many
+        // pages: the last region's free run at its end, and every region the growth adds
+        let (last, block) = (layout.num_regions() - 1, 1 << required_order_allocation);
+        let used = state.get_region(last).len() - state.get_region(last).trailing_free_pages();
+        let fits = (last..new_layout.num_regions()).any(|region| {
+            let start = if region == last {
+                used.next_multiple_of(block)
+            } else {
+                0
+            };
+            start + block <= new_layout.region_layout(region).num_pages()
+        });
+        if !fits {
+            return no_room();
+        }
         assert!(new_layout.len() >= layout.len());
 
-        self.storage.resize(new_layout.len())?;
+        self.storage.grow(new_layout.len())?;
         // Make the larger file durable before its layout can reach the on-disk header. A
         // subsequent commit writes this layout into the header, whose layout fields are shared by
         // both commit slots; if a crash persisted that header but not the file extension, every
@@ -2527,7 +2569,10 @@ impl TransactionalMemory {
 
         state.allocators_mut().resize_to(new_layout);
         state.header.set_layout(new_layout);
-        Ok(())
+        match Self::allocate_helper_retry(state, required_order_allocation, lowest)? {
+            Some(page) => Ok(page),
+            None => no_room(),
+        }
     }
 
     fn allocate<'txn>(

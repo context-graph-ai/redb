@@ -78,6 +78,16 @@ pub trait StorageBackend: 'static + Debug + Send + Sync {
     /// If `out.len()` + `offset` exceeds the length of the storage an appropriate `Error` must be returned.
     fn read(&self, offset: u64, out: &mut [u8]) -> core::result::Result<(), BackendError>;
 
+    /// Admits allocator growth without changing storage; refusal leaves the transaction usable.
+    fn admit_growth(&self, _len: u64) -> core::result::Result<(), BackendError> {
+        Ok(())
+    }
+
+    /// Whether a failed read fails every later call, as by default; if not, it is only returned.
+    fn failed_read_ends_handle(&self) -> bool {
+        true
+    }
+
     /// Sets the length of the storage.
     ///
     /// New positions in the storage must be initialized to zero.
@@ -850,6 +860,11 @@ impl Database {
     /// ends. It then closes as a dropped database does, ignoring any error.
     pub fn close(mut self) -> Result<(), DatabaseError> {
         self.close_or_defer()
+    }
+
+    /// Sets a live growth ceiling; None leaves growth unlimited. Existing pages stay usable.
+    pub fn set_file_size_limit(&self, limit: Option<u64>) {
+        *self.mem.file_size_limit.lock().unwrap() = limit.unwrap_or(u64::MAX);
     }
 
     // Closes the database, or defers the close to the end of the live write transaction, which is

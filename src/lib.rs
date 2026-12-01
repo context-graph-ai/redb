@@ -78,8 +78,8 @@ pub use db::{
 };
 pub use db::{CompactionMode, ConcurrencyMode};
 pub use error::{
-    BackendError, CommitError, CompactionError, CursorError, DatabaseError, Error, SavepointError,
-    SetDurabilityError, StorageError, TableError, TransactionError,
+    BackendError, CommitError, CompactionError, CursorError, DatabaseError, Error, FileSizeLimit,
+    SavepointError, SetDurabilityError, StorageError, TableError, TransactionError,
 };
 pub use error::{TableTypeMismatch, TypeDefinitionInfo};
 pub use key_range::KeyRange;

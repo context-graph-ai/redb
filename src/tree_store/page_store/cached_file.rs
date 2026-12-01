@@ -6,6 +6,7 @@ use crate::tree_store::page_store::base::PageHint;
 use crate::tree_store::page_store::lru_cache::LRUCache;
 use crate::{CacheStats, Result, StorageError};
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -292,9 +293,15 @@ impl CheckedBackend {
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        let len = self.len()?;
+        let end = offset.checked_add(out.len() as u64);
+        if end.is_none_or(|end| end > len) {
+            let at = format!("offset {offset}, length {}, file length {len}", out.len());
+            return Err(StorageError::Corrupted(format!("Read outside file: {at}")));
+        }
         let _gate = self.enter()?;
         let result = self.file.read(offset, out);
-        if result.is_err() {
+        if result.is_err() && self.file.failed_read_ends_handle() {
             self.io_failed.store(true, Ordering::Release);
         }
         result.map_err(StorageError::from)
@@ -325,6 +332,14 @@ impl CheckedBackend {
             self.io_failed.store(true, Ordering::Release);
         }
         result.map_err(StorageError::from)
+    }
+
+    // Asks the backend to admit the growth, then makes the storage that long. Neither refusal
+    // fails the backend: the file stays at its length and the next write may take less room
+    fn grow(&self, len: u64) -> Result<()> {
+        let _gate = self.enter()?;
+        self.file.admit_growth(len)?;
+        self.file.set_len(len).map_err(StorageError::from)
     }
 
     // Like write(), but a failure does not permanently fail the backend. For a write that only an
@@ -684,6 +699,16 @@ impl PagedCachedFile {
         }
 
         self.file.set_len(len)
+    }
+
+    // Growth leaves every cached page valid; a refused growth leaves the file usable. With checked
+    // reads a granted growth empties the read cache, so a large write holds no page read before it
+    pub(super) fn grow(&self, len: u64) -> Result {
+        self.file.grow(len)?;
+        if self.verify_on_read.load(Ordering::Acquire) {
+            self.invalidate_cache_all();
+        }
+        Ok(())
     }
 
     // Cancel writes before truncating so a concurrent reader's writeback cannot re-extend the

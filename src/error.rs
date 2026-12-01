@@ -109,6 +109,16 @@ impl core::error::Error for BackendError {
     }
 }
 
+/// A growth refused by a declared file-size ceiling, before the backend is changed.
+#[derive(Debug)]
+pub struct FileSizeLimit(pub u64, pub u64);
+impl Display for FileSizeLimit {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        write!(f, "file size {} reaches limit {}", self.0, self.1)
+    }
+}
+impl core::error::Error for FileSizeLimit {}
+
 /// General errors directly from the storage layer
 #[derive(Debug)]
 #[non_exhaustive]

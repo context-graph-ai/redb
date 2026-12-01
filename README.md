@@ -15,10 +15,61 @@ other builds").
 ## What a program gets
 
 - Damage to a page is reported as damage, not trusted.
+- A size limit refuses the one write that needs room while the store carries on.
+## Refusing growth, and failed reads
+
+Promise: a size limit refuses one write and the store carries on.
+
+For a store of 100,000 rows with 768-dimension vectors (417 MB of content), the file is 1.053 times
+its content at rest, at most 1.10 times during an import while a reader holds one commit throughout,
+and 1.43 times after erasing half its rows and adding as many back, until maintenance brings it to
+between 1.068 and 1.092. The figures are for that store.
+
 - The file grows in small steps. This is always on. Once its usable bytes pass 1 MiB, the file grows
   by a sixteenth of them, and never by less than twice the allocation that needed the room. Upstream
   doubles the file while it has one region, and adds a whole region at a time after that. A file
   under 1 MiB still doubles, and a region is still filled before the next one is started.
+- After a writer stopped without a clean close, the open takes the file's end to be the end of its
+  last whole page. This is always on. A kill or a power cut while the file grew can leave part of a
+  page at the end, and no commit that returned reaches into it. A writer's open cuts that part off.
+  A plain read-only open of such a file is refused with `DatabaseError::RepairAborted`.
+- `StorageBackend::admit_growth` is new, with a default that accepts. Before the file is resized, the
+  library asks the backend through it. A backend may refuse, and a refusal leaves the transaction
+  usable.
+- `Database::set_file_size_limit(Option<u64>)` is new. It sets a ceiling for the file's length, and
+  `None` removes it. Existing pages stay usable. When a write needs room beyond the limit, the file
+  grows only up to the limit, and if no block of the size asked for then fits, that one write is
+  refused. With the `std` feature the error is a `StorageError::Io` of kind `StorageFull` that
+  carries a `FileSizeLimit(file length, limit)`; without it, a `StorageError::Backend` that carries
+  the same value. `FileSizeLimit` is a new public type, exported from the crate root.
+- `StorageBackend::failed_read_ends_handle` is new, with a default that answers `true`. By default a
+  failed read ends the handle as upstream's does: every later call fails. A backend that answers
+  `false` has a failed read returned to its caller and nothing more, and the handle stays usable.
+  The library does not keep the drive's first error. A read that reaches past the end of the file is
+  refused as `StorageError::Corrupted`.
+- `WriteTransaction::reserve(pages)` is new. It allocates that many pages and frees them again
+  within the same transaction, so later work in the transaction can reuse them and does not meet a
+  refusal half way. Growth to make the room is subject to the size limit.
+Switched on by: the growth steps are always on. `admit_growth` takes effect only when a backend
+overrides it. Refusal takes effect only after `set_file_size_limit` is called with a limit. A write
+transaction that begins while a limit is set does not run the pass that frees pages after
+publication, because that pass commits again and a limit could refuse it.
+
+A durable commit without quick repair that is refused for room before it is published is undone,
+as an abort undoes it, and the error is returned to the caller; the handle stays usable. This holds
+on a database opened with any of the options `set_held_commits_callback`,
+`set_incremental_recovery`, `set_manual_compaction` or `set_file_size_limit`. A database with none
+of them commits as upstream does.
+
+Boundary: a failed write or sync, the header's among them, fails the backend, even when its error
+is of kind `StorageFull`. The commit is then not undone, and the handle refuses writes until the
+next open. A refused growth does not fail the backend.
+
+Boundary: a growth that fails, whether the backend refused it or the limit did, is returned once to
+the write that needed it, and the store carries on. It is not remembered, so the next attempt asks
+the backend and the limit again. Upstream remembers a failed resize as a past I/O
+failure and fails every later operation with it.
+
 ## Checking pages when they are read
 
 Promise: damage is reported as damage.

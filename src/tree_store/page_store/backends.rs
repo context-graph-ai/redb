@@ -18,6 +18,10 @@ impl ReadOnlyBackend {
 }
 
 impl StorageBackend for ReadOnlyBackend {
+    fn failed_read_ends_handle(&self) -> bool {
+        self.inner.failed_read_ends_handle()
+    }
+
     fn try_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
         self.inner.try_lock_range(start, end)
     }
