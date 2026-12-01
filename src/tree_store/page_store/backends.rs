@@ -63,7 +63,7 @@ impl StorageBackend for ReadOnlyBackend {
     }
 
     fn sync_data(&self) -> Result<(), BackendError> {
-        unreachable!()
+        self.inner.sync_data()
     }
 
     fn write(&self, _offset: u64, _data: &[u8]) -> Result<(), BackendError> {

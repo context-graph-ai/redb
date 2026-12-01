@@ -10,7 +10,7 @@ use crate::tree_store::btree_cursor::{
 };
 use crate::tree_store::btree_iters::{bounds_are_empty, encode_bounds};
 use crate::tree_store::btree_mutator::MutateHelper;
-use crate::tree_store::page_store::{Page, PageImpl, PageMut};
+use crate::tree_store::page_store::{Listed, Page, PageImpl, PageMut};
 use crate::tree_store::{
     AccessGuardMutInPlace, AllPageNumbersBtreeIter, BtreeCursorRange, BtreeExtractIf,
     PageAllocator, PageHint, PageNumber, PageNumberHashMap, PageResolver, PageTracker,
@@ -80,8 +80,15 @@ pub(super) struct UntypedBtree {
     root: Option<BtreeHeader>,
     hint: PageHint,
     key_width: Option<usize>,
-    _value_width: Option<usize>,
+    value_width: Option<usize>,
 }
+
+// Given each page before it is read, whether to read it, and a leaf's page once read, with the
+// rest of the position the walk started from; returns the position to stop at
+pub(crate) type PageVisitor<'v> =
+    dyn FnMut(&PagePath, &mut bool, Option<&PageImpl>, &[u32]) -> Result<Option<Vec<u32>>> + 'v;
+pub(crate) type LeafVisitor<'v> =
+    dyn FnMut(&PagePath, &mut bool, Option<&[u8]>) -> Result<bool> + 'v;
 
 impl UntypedBtree {
     pub(super) fn new(
@@ -96,7 +103,7 @@ impl UntypedBtree {
             root,
             hint,
             key_width,
-            _value_width: value_width,
+            value_width,
         }
     }
 
@@ -105,45 +112,89 @@ impl UntypedBtree {
     where
         F: FnMut(&PagePath) -> Result,
     {
-        if let Some(page_number) = self.root.map(|x| x.root) {
-            self.visit_pages_helper(PagePath::new_root(page_number), &mut visitor)?;
-        }
-
-        Ok(())
+        self.visit_pages_from(&[], false, &mut |path, _, page, _| {
+            if page.is_none() {
+                visitor(path)?;
+            }
+            Ok(None)
+        })
+        .map(drop)
     }
 
-    fn visit_pages_helper<F>(&self, path: PagePath, visitor: &mut F) -> Result
-    where
-        F: FnMut(&PagePath) -> Result,
-    {
+    // Walks the pages in tree order from the child indices `from`. Once a leaf is read, the other
+    // pages at its depth are leaves, which are read only when the visitor asks. A stop returns
+    // the visitor's position with the child indices down to its page in front. A `checked` walk
+    // checks each page it reads against its checksum
+    pub(crate) fn visit_pages_from(
+        &self,
+        from: &[u32],
+        checked: bool,
+        visitor: &mut PageVisitor<'_>,
+    ) -> Result<Option<Vec<u32>>> {
+        let Some(root) = self.root else {
+            return Ok(None);
+        };
+        let path = PagePath::new_root(root.root);
+        self.visit_pages_helper(path, (root.checksum, checked), from, &mut None, visitor)
+    }
+
+    fn visit_pages_helper(
+        &self,
+        path: PagePath,
+        (checksum, checked): (Checksum, bool),
+        from: &[u32],
+        leaves: &mut Option<usize>,
+        visitor: &mut PageVisitor<'_>,
+    ) -> Result<Option<Vec<u32>>> {
         if path.depth() > MAX_BTREE_DEPTH {
             return Err(crate::StorageError::Corrupted(
                 "Btree exceeded maximum depth".to_string(),
             ));
         }
-        visitor(&path)?;
-        let page = self.mem.get_page(path.page_number(), self.hint)?;
+        let mut read = *leaves != Some(path.depth());
+        if let Some(at) = visitor(&path, &mut read, None, from)? {
+            return Ok(Some(at));
+        }
+        if !read {
+            return Ok(None);
+        }
+        let (key, value) = (self.key_width, self.value_width);
+        let number = path.page_number();
+        let page = if checked {
+            (self.mem).get_checked_page(number, checksum, key, value, self.hint)?
+        } else {
+            self.mem.get_page(number, self.hint)?
+        };
 
         match PageType::from_page(&page)? {
             PageType::Leaf => {
-                // No-op
+                *leaves = Some(path.depth());
+                return visitor(&path, &mut false, Some(&page), from);
             }
             PageType::Branch => {
                 let accessor = BranchAccessor::new(&page, self.key_width);
-                for i in 0..accessor.count_children() {
+                let (&first, rest) = from.split_first().unwrap_or((&0, &[]));
+                for i in first as usize..accessor.count_children() {
                     let child_page = accessor.child_page(i).unwrap();
-                    if path.parents().contains(&child_page) || path.page_number() == child_page {
+                    if path.parents().contains(&child_page) || number == child_page {
                         return Err(crate::StorageError::Corrupted(
                             "Cycle detected in Btree pages".to_string(),
                         ));
                     }
-                    let child_path = path.with_child(child_page);
-                    self.visit_pages_helper(child_path, visitor)?;
+                    let from = if i == first as usize { rest } else { &[] };
+                    let child = path.with_child(child_page);
+                    let checksum = accessor.child_checksum(i).unwrap();
+                    if let Some(mut at) =
+                        self.visit_pages_helper(child, (checksum, checked), from, leaves, visitor)?
+                    {
+                        at.insert(0, u32::try_from(i).unwrap());
+                        return Ok(Some(at));
+                    }
                 }
             }
         }
 
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -199,6 +250,9 @@ impl UntypedBtreeMut {
 
     fn finalize_dirty_checksums_helper(&mut self, page_number: PageNumber) -> Result<Checksum> {
         assert!(self.page_allocator.uncommitted(page_number));
+        if let Some(leaf) = self.page_allocator.read_leaf(page_number)? {
+            return leaf_checksum(&leaf, self.key_width, self.value_width);
+        }
         let mut page = self.page_allocator.get_page_mut(page_number)?;
 
         match page.memory()[0] {
@@ -963,11 +1017,24 @@ impl RawBtree {
         Ok(self.root.map_or(0, |x| x.length))
     }
 
+    // Kept for the checks of whole trees in this crate's tests
+    #[allow(dead_code)]
     pub(crate) fn verify_checksum(&self) -> Result<bool> {
+        self.verify_listed(None, &mut |_| Ok(true))
+    }
+
+    // With `listed`, only the pages a commit lists are read: it wrote no other. `leaf` is handed
+    // each leaf that passes, while it is held
+    pub(crate) fn verify_listed(
+        &self,
+        listed: Option<&Listed>,
+        leaf: &mut dyn FnMut(&PageImpl) -> Result<bool>,
+    ) -> Result<bool> {
         if let Some(header) = self.root {
             let mut visited = Vec::new();
             let mut budget = self.mem.page_capacity();
-            self.verify_checksum_helper(header.root, header.checksum, &mut visited, &mut budget)
+            let (root, checksum) = (header.root, header.checksum);
+            self.verify_checksum_helper(root, checksum, &mut visited, &mut budget, listed, leaf)
         } else {
             Ok(true)
         }
@@ -981,21 +1048,35 @@ impl RawBtree {
         expected_checksum: Checksum,
         visited: &mut Vec<PageNumber>,
         budget: &mut u64,
+        listed: Option<&Listed>,
+        leaf: &mut dyn FnMut(&PageImpl) -> Result<bool>,
     ) -> Result<bool> {
         if visited.len() >= MAX_BTREE_DEPTH || visited.contains(&page_number) || *budget == 0 {
             return Ok(false);
         }
+        // Unlisted, the page and all below it are older; listed twice, the tree is damaged
+        if let Some(first) = listed.map(|listed| listed.first(page_number))
+            && first != Some(true)
+        {
+            return Ok(first.is_none());
+        }
         *budget -= 1;
         visited.push(page_number);
 
-        let page = self.mem.get_page(page_number, self.hint)?;
+        let (key, value) = (self.fixed_key_size, self.fixed_value_size);
+        let read =
+            (self.mem).get_checked_page(page_number, expected_checksum, key, value, self.hint);
+        let page = match read {
+            Err(StorageError::Corrupted(_)) => return Ok(false),
+            page => page?,
+        };
         let node_mem = page.memory();
         let result = Ok(match node_mem[0] {
             LEAF | SHARING_LEAF => {
                 if let Ok(computed) =
                     leaf_checksum(&page, self.fixed_key_size, self.fixed_value_size)
                 {
-                    expected_checksum == computed
+                    expected_checksum == computed && leaf(&page)?
                 } else {
                     false
                 }
@@ -1015,6 +1096,8 @@ impl RawBtree {
                         accessor.child_checksum(i).unwrap(),
                         visited,
                         budget,
+                        listed,
+                        leaf,
                     )? {
                         return Ok(false);
                     }
@@ -1085,17 +1168,6 @@ impl<K: Key, V: Value> Btree<K, V> {
 
     pub(crate) fn get_root(&self) -> Option<BtreeHeader> {
         self.root
-    }
-
-    pub(crate) fn verify_checksum(&self) -> Result<bool> {
-        RawBtree::new(
-            self.get_root(),
-            K::fixed_width(),
-            V::fixed_width(),
-            self.mem.clone(),
-            self.hint,
-        )
-        .verify_checksum()
     }
 
     pub(crate) fn visit_all_pages<F>(&self, visitor: F) -> Result

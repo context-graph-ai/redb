@@ -1,7 +1,9 @@
 use crate::transaction_tracker::TransactionId;
 use crate::tree_store::btree_base::{BtreeHeader, Checksum};
 use crate::tree_store::page_store::base::{MAX_PAGE_INDEX, MAX_REGIONS};
+use crate::tree_store::page_store::commit_pages::Listing;
 use crate::tree_store::page_store::layout::{DatabaseLayout, RegionLayout};
+use crate::tree_store::page_store::newest_commit::Found;
 use crate::tree_store::page_store::page_manager::{
     FILE_FORMAT_VERSION1, FILE_FORMAT_VERSION2, FILE_FORMAT_VERSION3, xxh3_checksum,
 };
@@ -110,6 +112,8 @@ pub(super) struct DatabaseHeader {
     pub(super) recovery_required: bool,
     pub(super) two_phase_commit: bool,
     pub(super) primary_unflushed: bool,
+    // What the open found of the newest commit; never written
+    pub(super) found: Found,
     page_size: u32,
     region_header_pages: u32,
     region_max_data_pages: u32,
@@ -200,6 +204,7 @@ impl UnrepairedDatabaseHeader {
                 recovery_required,
                 two_phase_commit,
                 primary_unflushed,
+                found: Found::Kept,
                 page_size,
                 region_header_pages,
                 region_max_data_pages,
@@ -344,6 +349,7 @@ impl UnrepairedDatabaseHeader {
                     "Both commit slots are corrupted".to_string(),
                 ));
             }
+            self.inner.past_failed_slot()?;
             self.inner.swap_primary_slot();
             return Ok(false);
         }
@@ -352,6 +358,7 @@ impl UnrepairedDatabaseHeader {
             self.inner.secondary_slot().transaction_id > self.inner.primary_slot().transaction_id;
         if secondary_newer && !self.secondary_corrupted {
             self.inner.swap_primary_slot();
+            self.inner.primary_unflushed = true;
             return Ok(false);
         }
 
@@ -366,6 +373,33 @@ impl UnrepairedDatabaseHeader {
             return Err(StorageError::Corrupted(
                 "Primary commit slot is corrupted".to_string(),
             ));
+        }
+        Ok(self.inner)
+    }
+
+    // The commit a reader beside a live writer serves: the primary when it is whole and synced,
+    // and otherwise the previous commit, in the other slot. Never the other slot for being newer:
+    // a commit's first header write puts it there before anything is synced. A marked two-phase
+    // primary whose other slot is not older is what a cut left, never a live writer: refused.
+    pub(super) fn finalize_beside_writer(mut self) -> Result<DatabaseHeader> {
+        if self.primary_corrupted || self.inner.primary_unflushed {
+            if self.secondary_corrupted {
+                return Err(StorageError::Corrupted(
+                    "Both commit slots are corrupted".to_string(),
+                ));
+            }
+            if self.primary_corrupted {
+                self.inner.past_failed_slot()?;
+            } else if self.inner.two_phase_commit
+                && self.inner.secondary_slot().transaction_id
+                    >= self.inner.primary_slot().transaction_id
+            {
+                return Err(StorageError::Corrupted(
+                    "The commit before an unsynced one is not older".to_string(),
+                ));
+            }
+            self.inner.swap_primary_slot();
+            self.inner.primary_unflushed = false;
         }
         Ok(self.inner)
     }
@@ -384,6 +418,7 @@ impl DatabaseHeader {
             recovery_required: true,
             two_phase_commit: false,
             primary_unflushed: false,
+            found: Found::Kept,
             page_size: layout.full_region_layout().page_size(),
             region_header_pages: layout.full_region_layout().get_header_pages(),
             region_max_data_pages: layout.full_region_layout().num_pages(),
@@ -469,11 +504,13 @@ impl DatabaseHeader {
         transaction_id: TransactionId,
         user_root: Option<BtreeHeader>,
         system_root: Option<BtreeHeader>,
+        listing: Listing,
     ) {
         let slot = &mut self.transaction_slots[self.primary_slot ^ 1];
         slot.transaction_id = transaction_id;
         slot.user_root = user_root;
         slot.system_root = system_root;
+        slot.listing = listing;
         slot.corrupt_bytes = None;
     }
 
@@ -527,6 +564,8 @@ pub(super) struct TransactionHeader {
     pub(super) user_root: Option<BtreeHeader>,
     pub(super) system_root: Option<BtreeHeader>,
     pub(super) transaction_id: TransactionId,
+    // The list of the pages the commit took, in bytes 88..104 of the slot
+    pub(super) listing: Listing,
     // When present, the original on-disk bytes of a slot whose checksum did not verify. They are
     // written back verbatim, so a slot that failed verification keeps its invalid checksum instead
     // of being re-serialized as if it were valid. `None` once the slot holds a new commit.
@@ -540,6 +579,7 @@ impl TransactionHeader {
             user_root: None,
             system_root: None,
             transaction_id,
+            listing: Listing::Redb,
             corrupt_bytes: None,
         }
     }
@@ -591,6 +631,7 @@ impl TransactionHeader {
             user_root,
             system_root,
             transaction_id,
+            listing: Listing::read(&data[88..104]),
             corrupt_bytes: if corrupted {
                 Some(data[..TRANSACTION_SIZE].try_into().unwrap())
             } else {
@@ -621,6 +662,7 @@ impl TransactionHeader {
         }
         result[TRANSACTION_ID_OFFSET..(TRANSACTION_ID_OFFSET + size_of::<u64>())]
             .copy_from_slice(&self.transaction_id.raw_id().to_le_bytes());
+        self.listing.write(&mut result[88..104]);
         let checksum = xxh3_checksum(&result[..SLOT_CHECKSUM_OFFSET]);
         result[SLOT_CHECKSUM_OFFSET..(SLOT_CHECKSUM_OFFSET + size_of::<Checksum>())]
             .copy_from_slice(&checksum.to_le_bytes());

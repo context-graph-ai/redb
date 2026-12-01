@@ -4,15 +4,18 @@ mod base;
 mod bitmap;
 mod buddy_allocator;
 mod cached_file;
+mod commit_pages;
 mod fast_hash;
 #[cfg(feature = "std")]
 pub mod file_backend;
 pub(crate) mod header;
 mod layout;
 mod lru_cache;
+mod newest_commit;
 pub(crate) mod page_manager;
 mod region;
 mod savepoint;
+mod sweep;
 #[allow(clippy::pedantic, dead_code)]
 mod xxh3;
 
@@ -21,9 +24,11 @@ pub(crate) use backends::ReadOnlyBackend;
 pub(crate) use base::{
     MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, Page, PageHint, PageNumber, PageTracker, ScopedBorrow,
 };
+pub(crate) use commit_pages::{Listed, hold_retired, retire_commit_pages};
 pub(crate) use fast_hash::{PageNumberHashMap, PageNumberHashSet};
 pub(crate) use header::PAGE_SIZE;
 pub(crate) use layout::DatabaseLayout;
+pub(crate) use newest_commit::{Found, Opening};
 pub(crate) use page_manager::{
     AllocationPolicy, FILE_FORMAT_VERSION3, HeaderGuard, PageAllocator, PageResolver, ShrinkPolicy,
     TransactionalMemory, WriterLock, xxh3_checksum,

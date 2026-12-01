@@ -221,7 +221,7 @@ impl DatabaseLayout {
         }
     }
 
-    pub(super) fn len(&self) -> u64 {
+    pub(crate) fn len(&self) -> u64 {
         let last = self.num_regions() - 1;
         self.region_base_address(last) + self.region_layout(last).len()
     }

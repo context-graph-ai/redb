@@ -2,6 +2,7 @@ use crate::BackendError;
 use crate::transaction_tracker::{SavepointId, TransactionId, TransactionTracker};
 use crate::transactions::AllocatorStateLatch;
 use crate::tree_store::ReadOnlyBackend;
+use crate::tree_store::page_store::{Found, Listed, Opening};
 use crate::tree_store::{
     AllocationPolicy, BtreeHeader, HeaderGuard, InternalTableDefinition, PAGE_SIZE, PageHint,
     PageNumber, PageResolver, SerializedSavepoint, ShrinkPolicy, TableTree, TableType,
@@ -28,7 +29,7 @@ use std::fs::OpenOptions;
 #[cfg(feature = "std")]
 use std::path::Path;
 
-use crate::error::TransactionError;
+use crate::error::{LockResultExt, TransactionError};
 use crate::sealed::Sealed;
 use crate::transactions::{
     ALLOCATOR_STATE_TABLE_NAME, AllocatorStateKey, AllocatorStateTree, DATA_ALLOCATED_TABLE,
@@ -643,7 +644,9 @@ pub trait ReadableDatabase: Sealed {
 ///
 /// That holds in `ExclusiveWriter`, the default concurrency mode, alone: in the others, a reader
 /// opened in the writer's mode shares the file with it and follows its commits. See
-/// [`Builder::set_concurrency_mode`](crate::Builder::set_concurrency_mode).
+/// [`Builder::set_concurrency_mode`](crate::Builder::set_concurrency_mode). One opened with
+/// [`Builder::open_beside_writer_with_backend`](crate::Builder::open_beside_writer_with_backend)
+/// takes no lock and follows the writer's commits.
 ///
 /// # Examples
 ///
@@ -687,6 +690,7 @@ impl Sealed for ReadOnlyDatabase {}
 
 impl ReadableDatabase for ReadOnlyDatabase {
     fn begin_read(&self) -> Result<ReadTransaction, TransactionError> {
+        self.mem.prove_new_commit()?;
         let (guard, root) =
             TransactionGuard::allocate_read(self.transaction_tracker.clone(), &self.mem)?;
         #[cfg(feature = "logging")]
@@ -701,6 +705,14 @@ impl ReadableDatabase for ReadOnlyDatabase {
 }
 
 impl ReadOnlyDatabase {
+    /// [`Database::opened_past_damaged_commit`] for the newest commit this reader has checked.
+    /// A commit the writer replaced while it was checked fails the same way, so the answer can be
+    /// true with nothing damaged, until this reader checks a newer commit; it means damage when
+    /// no writer had the file open.
+    pub fn opened_past_damaged_commit(&self) -> bool {
+        self.mem.found() == Found::DroppedDamaged
+    }
+
     /// Opens an existing redb database.
     #[cfg(feature = "std")]
     pub fn open(path: impl AsRef<Path>) -> Result<ReadOnlyDatabase, DatabaseError> {
@@ -717,18 +729,22 @@ impl ReadOnlyDatabase {
         Ok(self.mem.close(None)?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         file: Box<dyn StorageBackend>,
         page_size: usize,
         region_size: Option<u64>,
         cache_size: usize,
         concurrency_mode: ConcurrencyMode,
+        opening: Opening,
+        verify_on_read: bool,
+        incremental_recovery: bool,
     ) -> Result<Self, DatabaseError> {
         #[cfg(feature = "logging")]
         let file_path = format!("{:?}", &file);
         #[cfg(feature = "logging")]
         debug!("Opening database in read-only {:?}", &file_path);
-        let (mem, _writer_lock) = TransactionalMemory::new(
+        let (mut mem, _writer_lock) = TransactionalMemory::open(
             Box::new(ReadOnlyBackend::new(file)),
             false,
             page_size,
@@ -736,10 +752,21 @@ impl ReadOnlyDatabase {
             cache_size,
             true,
             concurrency_mode,
+            opening,
         )?;
+        mem.set_verify_on_read(verify_on_read);
+        mem.incremental_recovery = incremental_recovery;
         let mem = Arc::new(mem);
-        // A reader beside a multi-process writer never allocates, so it loads no allocator state
-        if !concurrency_mode.is_multi_process_writable() {
+        match opening {
+            Opening::BesideWriter if incremental_recovery => {
+                mem.load_newest_commit()?;
+                mem.prove_newest()?;
+            }
+            Opening::Alone => mem.prove_newest()?,
+            Opening::BesideWriter | Opening::Locked => {}
+        }
+        // A reader that takes no lock never allocates, so it loads no allocator state
+        if !concurrency_mode.is_multi_process_writable() && opening == Opening::Locked {
             // If the last transaction used 2-phase commit and updated the allocator state table, then
             // we can just load the allocator state from there. Otherwise, we need a full repair
             if let Some(tree) = Database::get_allocator_state_table(&mem)? {
@@ -867,6 +894,19 @@ impl Database {
         self.close_or_defer()
     }
 
+    /// Finds free pages after a crash, with [`Builder::set_incremental_recovery`], looking at up
+    /// to `allowance` pages; returns how many are left. Waits for a write transaction to end.
+    pub fn recovery_step(&self, allowance: usize) -> Result<u64, StorageError> {
+        let _slot = WriteSlot::take(self.transaction_tracker.clone());
+        self.mem.recovery_step(allowance)
+    }
+
+    /// The pages left to look at for free ones, `None` when none are; the file's length; and
+    /// the length it may grow to.
+    pub fn recovery_state(&self) -> Result<(Option<u64>, u64, u64), StorageError> {
+        self.mem.recovery_state()
+    }
+
     /// Sets a live growth ceiling; None leaves growth unlimited. Existing pages stay usable.
     pub fn set_file_size_limit(&self, limit: Option<u64>) {
         *self.mem.file_size_limit.lock().unwrap() = limit.unwrap_or(u64::MAX);
@@ -899,26 +939,34 @@ impl Database {
     pub(crate) fn verify_primary_checksums(mem: Arc<TransactionalMemory>) -> Result<bool> {
         let data_root = mem.get_data_root();
         let system_root = mem.get_system_root();
-        Self::verify_checksums(mem, data_root, system_root)
+        Self::verify_checksums(mem, data_root, system_root, None)
+    }
+
+    /// Whether this open, after a kill, found the newest commit damaged although it had been
+    /// synced, and opened on the commit before it. A commit a kill cut short is dropped without
+    /// this. Only with [`Builder::set_incremental_recovery`]; fixed for the life of the handle.
+    pub fn opened_past_damaged_commit(&self) -> bool {
+        self.mem.found() == Found::DroppedDamaged
     }
 
     // Verifies the checksums reachable from the given data and system roots, and from the user
     // roots of the persistent savepoints recorded in the system tree, reading pages through `mem`
     // (i.e. from disk if its cache was invalidated first).
-    fn verify_checksums(
+    pub(crate) fn verify_checksums(
         mem: Arc<TransactionalMemory>,
         data_root: Option<BtreeHeader>,
         system_root: Option<BtreeHeader>,
+        listed: Option<&Listed>,
     ) -> Result<bool> {
         let resolver = PageResolver::new(mem.clone());
-        let table_tree = TableTree::new(
-            data_root,
-            PageHint::None,
-            Arc::new(TransactionGuard::untracked()),
-            resolver.clone(),
-        )?;
-        if !table_tree.verify_checksums()? {
+        if !TableTree::verify_checksums(data_root, resolver.clone(), listed)?
+            || !TableTree::verify_checksums(system_root, resolver.clone(), listed)?
+        {
             return Ok(false);
+        }
+        // A commit's list never holds a saved tree's pages but those its own trees reach
+        if listed.is_some() {
+            return Ok(true);
         }
         let system_table_tree = TableTree::new(
             system_root,
@@ -926,20 +974,11 @@ impl Database {
             Arc::new(TransactionGuard::untracked()),
             resolver.clone(),
         )?;
-        if !system_table_tree.verify_checksums()? {
-            return Ok(false);
-        }
         // A persistent savepoint keeps the pages of the user tree it saved, and restoring it makes
         // them the current tree again, so they are part of the committed state. The system tree
         // verified above, so the savepoint records are intact.
         for user_root in Self::persistent_savepoint_roots(&system_table_tree, resolver.clone())? {
-            let saved_tree = TableTree::new(
-                user_root,
-                PageHint::None,
-                Arc::new(TransactionGuard::untracked()),
-                resolver.clone(),
-            )?;
-            if !saved_tree.verify_checksums()? {
+            if !TableTree::verify_checksums(user_root, resolver.clone(), None)? {
                 return Ok(false);
             }
         }
@@ -1091,7 +1130,13 @@ impl Database {
         // the live and durable states are identical here, so this is a valid check. When the reload
         // finds another process's commit, the snapshot it recorded is compared instead: that is
         // what the next open trusts.
-        let own_allocator_hash = self.mem.allocator_hash();
+        // While the sweep after a kill is finding the free pages, those it has not reached count as
+        // taken, so only the rebuild below says which are free; a write dropped meanwhile left
+        // pages taken, which the comparison finds
+        let own_allocator_hash = match (self.mem.sweeping(), self.mem.needs_repair()) {
+            (true, false) => None,
+            (false, _) | (true, true) => Some(self.mem.allocator_hash()),
+        };
         let mem = Arc::get_mut(&mut self.mem).unwrap();
         let (mut was_clean, peer_committed) = mem.clear_cache_and_reload()?;
         let allocator_hash = if peer_committed {
@@ -1109,7 +1154,7 @@ impl Database {
                 None
             }
         } else {
-            Some(own_allocator_hash)
+            own_allocator_hash
         };
         // An interrupted compaction or repair may leave no allocator snapshot. Record one so
         // the next writer can load it without rebuilding again.
@@ -1127,9 +1172,11 @@ impl Database {
             _ => unreachable!(),
         })?;
 
+        let list = Self::mark_commit_pages(&self.mem)?;
         if old_roots != new_roots
             || allocator_hash.is_some_and(|hash| hash != self.mem.allocator_hash())
             || rolling_back_non_durable
+            || list.is_none()
         {
             was_clean = false;
         }
@@ -1145,6 +1192,9 @@ impl Database {
                 ShrinkPolicy::Never,
                 None,
             )?;
+            // A reader beside the writer may still prove the commit this one supersedes by its
+            // list, which the next commit retires, as a write transaction's
+            *self.mem.repair_superseded.lock().or_poisoned()? = list.unwrap_or_default();
             // Reserve the id, or the next write transaction would commit with the same one,
             // which crash recovery could then resolve to the wrong slot
             self.transaction_tracker
@@ -1248,6 +1298,7 @@ impl Database {
             self.mem.clone(),
             data_root,
             system_root,
+            None,
         )?)
     }
 
@@ -1712,6 +1763,19 @@ impl Database {
         Ok([data_root, system_root])
     }
 
+    // Marks allocated the newest commit's page list, which only its header slot names, so that no
+    // rebuild reaches it; the next commit retires it. Returns its pages, `None` when it is damaged
+    fn mark_commit_pages(mem: &TransactionalMemory) -> Result<Option<Vec<PageNumber>>> {
+        let pages = match mem.superseded_commit_pages() {
+            Err(StorageError::Corrupted(_)) => return Ok(None),
+            pages => pages?,
+        };
+        for &page in &pages {
+            mem.mark_page_allocated(page)?;
+        }
+        Ok(Some(pages))
+    }
+
     fn with_recounted_length(root: Option<BtreeHeader>, length: u64) -> Option<BtreeHeader> {
         root.map(|header| BtreeHeader::new(header.root, header.checksum, length))
     }
@@ -1749,6 +1813,7 @@ impl Database {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         file: Box<dyn StorageBackend>,
         allow_initialize: bool,
@@ -1757,19 +1822,30 @@ impl Database {
         cache_size: usize,
         concurrency_mode: ConcurrencyMode,
         repair: RepairConfig<'_>,
+        held_commits: Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>,
     ) -> Result<Self, DatabaseError> {
         let RepairConfig {
             check_integrity: check_integrity_on_open,
             callback: repair_callback,
             verify_on_read,
+            incremental_recovery,
+            manual_compaction,
         } = repair;
+        if held_commits.is_some() && concurrency_mode.is_multi_process_writable() {
+            return Err(BackendError::invalid_input("held commits need ExclusiveWriter").into());
+        }
+        if incremental_recovery && concurrency_mode.is_multi_process_writable() {
+            return Err(
+                BackendError::invalid_input("incremental recovery needs ExclusiveWriter").into(),
+            );
+        }
         #[cfg(feature = "logging")]
         let file_path = format!("{:?}", &file);
         #[cfg(feature = "logging")]
         debug!("Opening database {:?}", &file_path);
         // The open runs under this lock, which the multi-writer open took for the header read
         // below and the repair after it, and which the transactions it runs are lent
-        let (mem, writer_lock) = TransactionalMemory::new(
+        let (mut mem, writer_lock) = TransactionalMemory::new(
             file,
             allow_initialize,
             page_size,
@@ -1778,6 +1854,10 @@ impl Database {
             false,
             concurrency_mode,
         )?;
+        mem.held_commits = held_commits;
+        mem.incremental_recovery = incremental_recovery;
+        mem.manual_compaction = manual_compaction;
+        mem.set_verify_on_read(verify_on_read);
         let mut mem = Arc::new(mem);
         // If the last transaction used 2-phase commit and updated the allocator state table, then
         // we can just load the allocator state from there. Otherwise, unless nothing has been
@@ -1800,6 +1880,13 @@ impl Database {
             // recover, and a repair would only report a new file as not shut down cleanly, and
             // fail every create for a repair callback that aborts
             mem.load_empty_allocator_state()?;
+            false
+        } else if incremental_recovery && !check_integrity_on_open {
+            // After a crash: the newest commit is checked by its list, and a sweep finds the free
+            // pages in bounded steps. A fall back to the commit before it reaches the file with
+            // the next commit's header, so that every reader is given that commit under its own id
+            mem.prove_newest()?;
+            mem.start_recovery()?;
             false
         } else {
             #[cfg(feature = "logging")]
@@ -2188,12 +2275,21 @@ fn close_database(
             false
         }
         Some(writer_lock) => {
-            result = ensure_allocator_state_table_and_trim(
-                transaction_tracker,
-                mem,
-                Some(writer_lock),
-                None,
-            );
+            // The allocator state saved holds every free page only once the sweep is done
+            result = mem.recovery_step(usize::MAX).and_then(|_| {
+                // A valid saved state holds: saving it again would take pages and grow a packed file
+                if (mem.incremental_recovery || mem.manual_compaction)
+                    && Database::get_allocator_state_table(mem)?.is_some()
+                {
+                    return Ok(());
+                }
+                ensure_allocator_state_table_and_trim(
+                    transaction_tracker,
+                    mem,
+                    Some(writer_lock),
+                    None,
+                )
+            });
             #[cfg(feature = "logging")]
             if result.is_err() {
                 warn!("Failed to write allocator state table. Repair may be required at restart.");
@@ -2205,6 +2301,10 @@ fn close_database(
     // above has synced to the file's latest commit and recorded the allocator state. Without a
     // record, write no header, and leave the file for the next open to recover.
     let writer_lock = writer_lock.filter(|_| recorded);
+    // Refused room, the save leaves the file to the next open's sweep, which loses nothing
+    if result.as_ref().is_err_and(refused_for_room) {
+        result = Ok(());
+    }
 
     let close_result = mem.close(writer_lock.as_ref());
     #[cfg(feature = "logging")]
@@ -2212,6 +2312,17 @@ fn close_database(
         warn!("Failed to flush database file. Repair may be required at restart.");
     }
     result.and(close_result)
+}
+
+// Whether a growth was refused by the file size limit
+pub(crate) fn refused_for_room(error: &StorageError) -> bool {
+    let refusal = match error {
+        #[cfg(feature = "std")]
+        StorageError::Io(error) => error.get_ref(),
+        StorageError::Backend(refusal) => Some(&**refusal),
+        _ => None,
+    };
+    refusal.is_some_and(|refusal| refusal.is::<crate::FileSizeLimit>())
 }
 
 impl Drop for Database {
@@ -2322,6 +2433,8 @@ struct RepairConfig<'a> {
     check_integrity: bool,
     callback: &'a (dyn Fn(&mut RepairSession) + 'static),
     verify_on_read: bool,
+    incremental_recovery: bool,
+    manual_compaction: bool,
 }
 
 /// Configuration builder of a redb [Database].
@@ -2333,6 +2446,9 @@ pub struct Builder {
     check_integrity_on_open: bool,
     verify_on_read: bool,
     repair_callback: Box<dyn Fn(&mut RepairSession)>,
+    held_commits: Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>,
+    incremental_recovery: bool,
+    manual_compaction: bool,
 }
 
 impl Builder {
@@ -2354,7 +2470,26 @@ impl Builder {
             check_integrity_on_open: false,
             verify_on_read: false,
             repair_callback: Box::new(|_| {}),
+            held_commits: None,
+            incremental_recovery: false,
+            manual_compaction: false,
         }
+    }
+
+    /// Tells a database opened for writing which commits are still read by readers it cannot
+    /// see, such as ones opened with [`Builder::open_beside_writer_with_backend`].
+    ///
+    /// Before the writer reuses pages that a commit freed, it calls `oldest_held`. The answer is
+    /// the id of the oldest commit such a reader holds (see [`ReadTransaction::commit_id`]), or
+    /// `None` when none is held; no page that the named commit, or a later one, can reach is
+    /// reused. The callback is called while a commit is in progress, so it must not wait on
+    /// that commit. An open in a multi-process [`ConcurrencyMode`] with it set is refused.
+    pub fn set_held_commits_callback(
+        &mut self,
+        oldest_held: impl Fn() -> Option<u64> + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.held_commits = Some(Arc::new(oldest_held));
+        self
     }
 
     /// Set a callback which will be invoked periodically in the event that the database file needs
@@ -2421,6 +2556,25 @@ impl Builder {
         self
     }
 
+    /// Have each commit that is not two-phase list the pages it took, so that an open after a
+    /// crash checks those pages alone and opens as fast as after a clean close. Until
+    /// [`Database::recovery_step`] has then found the free pages, the file grows to make room.
+    /// [`Durability::None`](crate::Durability::None) is refused while this is set. Defaults to
+    /// `false`. Every open in a multi-process [`ConcurrencyMode`] with it set, read-only ones
+    /// included, is refused.
+    pub fn set_incremental_recovery(&mut self, enabled: bool) -> &mut Self {
+        self.incremental_recovery = enabled;
+        self
+    }
+
+    /// Leave the file's length to [`WriteTransaction::compact_pages_choosing`] and the close: a commit
+    /// does not trim the file, frees pages only at its own end, and releases the pages freed
+    /// earlier within an allowance of about the pages it takes. Defaults to `false`.
+    pub fn set_manual_compaction(&mut self, enabled: bool) -> &mut Self {
+        self.manual_compaction = enabled;
+        self
+    }
+
     #[cfg(any(test, fuzzing))]
     pub fn set_region_size(&mut self, size: u64) -> &mut Self {
         assert!(size.is_power_of_two());
@@ -2452,7 +2606,10 @@ impl Builder {
                 check_integrity: self.check_integrity_on_open,
                 callback: &self.repair_callback,
                 verify_on_read: self.verify_on_read,
+                incremental_recovery: self.incremental_recovery,
+                manual_compaction: self.manual_compaction,
             },
+            self.held_commits.clone(),
         )
     }
 
@@ -2472,7 +2629,10 @@ impl Builder {
                 check_integrity: self.check_integrity_on_open,
                 callback: &self.repair_callback,
                 verify_on_read: self.verify_on_read,
+                incremental_recovery: self.incremental_recovery,
+                manual_compaction: self.manual_compaction,
             },
+            self.held_commits.clone(),
         )
     }
 
@@ -2502,12 +2662,56 @@ impl Builder {
         &self,
         backend: impl StorageBackend,
     ) -> Result<ReadOnlyDatabase, DatabaseError> {
+        self.open_read_only_as(backend, Opening::Locked)
+    }
+
+    /// Opens an existing database for reading through `backend`, whether or not another handle,
+    /// in this process or another, has it open for writing.
+    ///
+    /// No lock is taken and nothing is repaired or written: whoever supplies the backend answers
+    /// for there being at most one writer. Each [`ReadableDatabase::begin_read`] on the returned
+    /// database reads the commit that is newest on disk when it is called, and that commit stays
+    /// whole for as long as the writer is told it is held (see
+    /// [`Builder::set_held_commits_callback`]).
+    pub fn open_beside_writer_with_backend(
+        &self,
+        backend: impl StorageBackend,
+    ) -> Result<ReadOnlyDatabase, DatabaseError> {
+        self.open_read_only_as(backend, Opening::BesideWriter)
+    }
+
+    /// As [`Self::open_beside_writer_with_backend`], for a caller that states no writer has the
+    /// file open, or starts one, while this open runs: no lock is taken, and nothing is written.
+    /// The newest commit is taken as a writer's open would take it after a kill, and proved; one
+    /// still marked unsynced is synced first, and the open is refused when that sync fails.
+    pub fn open_alone_with_backend(
+        &self,
+        backend: impl StorageBackend,
+    ) -> Result<ReadOnlyDatabase, DatabaseError> {
+        self.open_read_only_as(backend, Opening::Alone)
+    }
+
+    /// The read-only open `opening` names. Incremental recovery needs a file that only one
+    /// process writes
+    fn open_read_only_as(
+        &self,
+        backend: impl StorageBackend,
+        opening: Opening,
+    ) -> Result<ReadOnlyDatabase, DatabaseError> {
+        if self.incremental_recovery && self.concurrency_mode.is_multi_process_writable() {
+            return Err(
+                BackendError::invalid_input("incremental recovery needs ExclusiveWriter").into(),
+            );
+        }
         ReadOnlyDatabase::new(
             Box::new(backend),
             self.page_size,
             None,
             self.cache_size,
             self.concurrency_mode,
+            opening,
+            self.verify_on_read,
+            self.incremental_recovery,
         )
     }
 
@@ -2527,7 +2731,10 @@ impl Builder {
                 check_integrity: self.check_integrity_on_open,
                 callback: &self.repair_callback,
                 verify_on_read: self.verify_on_read,
+                incremental_recovery: self.incremental_recovery,
+                manual_compaction: self.manual_compaction,
             },
+            self.held_commits.clone(),
         )
     }
 }

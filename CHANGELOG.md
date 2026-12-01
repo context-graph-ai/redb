@@ -5,10 +5,12 @@
 Base: redb 5.0.0 (tag `v5.0.0`).
 
 Changes, each described in the README section of the same name:
+- Reading a file while its writer has it open
 - Refusing growth, and failed reads
 - Checking pages when they are read
 - Reading and writing without copying
 - Smaller leaves
+- Fast open after a kill
 Bytes on disk: differ from redb 5.0.0; each difference carries a mark (README, "Files from other
 builds").
 

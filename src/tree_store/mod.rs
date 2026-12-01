@@ -11,7 +11,7 @@ pub(crate) mod page_store;
 mod table_tree;
 mod table_tree_base;
 
-pub(crate) use btree::{Btree, BtreeMut, BtreeStats, RawBtree};
+pub(crate) use btree::{Btree, BtreeMut, BtreeStats, PagePath, RawBtree};
 pub(crate) use btree_base::BtreeHeader;
 pub use btree_base::{AccessGuard, AccessGuardMut, AccessGuardMutInPlace};
 pub(crate) use btree_base::{BRANCH, LEAF, LeafAccessor, RawLeafBuilder, SHARING_LEAF, whole_key};
@@ -30,8 +30,8 @@ pub(crate) use page_store::{
     AllocationPolicy, DatabaseLayout, FILE_FORMAT_VERSION3, HeaderGuard, MAX_PAIR_LENGTH,
     MAX_VALUE_LENGTH, PAGE_SIZE, Page, PageAllocator, PageHint, PageNumber, PageNumberHashMap,
     PageNumberHashSet, PageResolver, PageTracker, ScopedBorrow, SerializedSavepoint, ShrinkPolicy,
-    TransactionalMemory, WriterLock,
+    TransactionalMemory, WriterLock, hold_retired, retire_commit_pages,
 };
 pub use page_store::{InMemoryBackend, Savepoint};
-pub(crate) use table_tree::{PageListMut, TableTree, TableTreeMut};
+pub(crate) use table_tree::{PageListMut, TableTree, TableTreeMut, visit_tables_from};
 pub(crate) use table_tree_base::{InternalTableDefinition, TableType};

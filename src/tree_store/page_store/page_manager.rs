@@ -16,13 +16,14 @@ use crate::tree_store::page_store::active_transactions;
 use crate::tree_store::page_store::base::{MAX_PAGE_INDEX, PageHint};
 use crate::tree_store::page_store::buddy_allocator::BuddyAllocator;
 use crate::tree_store::page_store::cached_file::PagedCachedFile;
+use crate::tree_store::page_store::commit_pages::Listing;
 use crate::tree_store::page_store::fast_hash::{PageNumberHashMap, PageNumberHashSet, Shrink};
 use crate::tree_store::page_store::header::{
     DB_HEADER_SIZE, DatabaseHeader, MAGICNUMBER, TransactionHeader, UnrepairedDatabaseHeader,
 };
 use crate::tree_store::page_store::layout::DatabaseLayout;
 use crate::tree_store::page_store::region::{Allocators, RegionTracker};
-use crate::tree_store::page_store::{PageImpl, PageMut, ScopedBorrow, hash128_with_seed};
+use crate::tree_store::page_store::{Opening, PageImpl, PageMut, ScopedBorrow, hash128_with_seed};
 use crate::tree_store::{Page, PageNumber, PageTracker};
 use crate::{DatabaseError, Result, StorageBackend, StorageError};
 use alloc::boxed::Box;
@@ -35,7 +36,7 @@ use core::cmp::{max, min};
 use core::convert::TryInto;
 use core::mem;
 use core::ops::{Bound, Deref, Range};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(feature = "logging")]
 use log::{error, warn};
 
@@ -113,6 +114,7 @@ impl PageResolver {
         Self { mem }
     }
 
+    #[inline]
     pub(crate) fn get_page(&self, page_number: PageNumber, hint: PageHint) -> Result<PageImpl> {
         self.mem.get_page(page_number, hint)
     }
@@ -146,20 +148,20 @@ impl PageResolver {
     }
 }
 
-// Shards for `UncommittedPages`, padded to a cache line: the contention being removed is cores
-// handing one lock's line back and forth, worst between cores in different L3 domains, which
-// shards sharing a line would reintroduce.
-const UNCOMMITTED_SHARDS: usize = 64;
+// One shard: a commit drains one set instead of 64, and a write transaction's tables are rarely
+// written from several threads at once.
+const UNCOMMITTED_SHARDS: usize = 1;
 
-#[repr(align(64))]
 struct UncommittedShard(Mutex<PageNumberHashSet>);
 
 /// The pages a write transaction has allocated since its last commit, which `uncommitted()`
 /// answers from and rollback frees. Every allocation, free and `uncommitted()` check consults it,
-/// and it can never be switched off, so it is sharded by page to keep concurrent writers -- tables
-/// of one transaction may be written from different threads -- off a single lock.
+/// and it can never be switched off, so it is locked: tables of one transaction may be written
+/// from different threads.
 struct UncommittedPages {
     shards: Vec<UncommittedShard>,
+    // The pages held, and the most held at once
+    taken: (AtomicUsize, AtomicUsize),
 }
 
 impl UncommittedPages {
@@ -168,20 +170,27 @@ impl UncommittedPages {
             shards: (0..UNCOMMITTED_SHARDS)
                 .map(|_| UncommittedShard(Mutex::new(PageNumberHashSet::default())))
                 .collect(),
+            taken: Default::default(),
         }
     }
 
     fn shard(&self, page: PageNumber) -> &Mutex<PageNumberHashSet> {
-        &self.shards[page.page_index as usize % UNCOMMITTED_SHARDS].0
+        &self.shards[page.page_index as usize % self.shards.len()].0
     }
 
     fn insert(&self, page: PageNumber) {
         assert!(self.shard(page).lock().unwrap().insert(page));
+        let held = self.taken.0.fetch_add(1, Ordering::Relaxed) + 1;
+        self.taken.1.fetch_max(held, Ordering::Relaxed);
     }
 
     /// Removes `page` if present. Returns whether it was in the set.
     fn remove(&self, page: PageNumber) -> bool {
-        self.shard(page).lock().unwrap().remove(&page)
+        let removed = self.shard(page).lock().unwrap().remove(&page);
+        self.taken
+            .0
+            .fetch_sub(usize::from(removed), Ordering::Relaxed);
+        removed
     }
 
     fn contains(&self, page: PageNumber) -> bool {
@@ -191,6 +200,7 @@ impl UncommittedPages {
     /// Drains every shard, returning all the pages recorded.
     fn take_all(&self) -> PageNumberHashSet {
         let mut result = PageNumberHashSet::default();
+        self.taken.0.store(0, Ordering::Relaxed);
         for shard in &self.shards {
             result.extend(mem::take(&mut *shard.0.lock().unwrap()));
         }
@@ -204,17 +214,23 @@ impl UncommittedPages {
 #[derive(Clone)]
 pub(crate) struct PageAllocator {
     mem: Arc<TransactionalMemory>,
-    policy: AllocationPolicy,
+    // Whether every allocation takes the lowest place, which a compaction step turns on
+    lowest: Arc<AtomicBool>,
     allocated_since_commit: Arc<UncommittedPages>,
 }
 
 impl PageAllocator {
     pub(crate) fn new(mem: Arc<TransactionalMemory>, policy: AllocationPolicy) -> Self {
+        let lowest = matches!(policy, AllocationPolicy::Lowest);
         Self {
             mem,
-            policy,
+            lowest: Arc::new(AtomicBool::new(lowest)),
             allocated_since_commit: Arc::new(UncommittedPages::new()),
         }
+    }
+
+    pub(crate) fn set_lowest(&self) {
+        self.lowest.store(true, Ordering::Relaxed);
     }
 
     /// Returns a `PageResolver` for constructing read-only views of this transaction's pages.
@@ -244,6 +260,8 @@ impl PageAllocator {
     /// allocated-since-commit set and frees each page.
     pub(crate) fn rollback_all(&self) {
         self.mem.debug_assert_no_dirty_pages();
+        // A list reserved for the commit is among the pages freed
+        *self.mem.commit_pages.lock().unwrap() = None;
         let drained = self.take_allocated_since_commit();
         for page in &drained {
             self.mem.free(*page, &PageTracker::ignore());
@@ -251,9 +269,10 @@ impl PageAllocator {
     }
 
     pub(crate) fn allocate<'a>(&self, size: usize, allocated: &PageTracker) -> Result<PageMut<'a>> {
-        let page = match self.policy {
-            AllocationPolicy::Default => self.mem.allocate(size, allocated)?,
-            AllocationPolicy::Lowest => self.mem.allocate_lowest(size, allocated)?,
+        let page = if self.lowest.load(Ordering::Relaxed) {
+            self.mem.allocate_lowest(size, allocated)?
+        } else {
+            self.mem.allocate(size, allocated)?
         };
         self.allocated_since_commit.insert(page.get_page_number());
         Ok(page)
@@ -270,6 +289,15 @@ impl PageAllocator {
         let page = self.mem.allocate_lowest(size, allocated)?;
         self.allocated_since_commit.insert(page.get_page_number());
         Ok(page)
+    }
+
+    // The pages this transaction has taken and not committed, now and at the most
+    pub(crate) fn count_uncommitted_pages(&self) -> (usize, usize) {
+        let taken = &self.allocated_since_commit.taken;
+        (
+            taken.0.load(Ordering::Relaxed),
+            taken.1.load(Ordering::Relaxed),
+        )
     }
 
     pub(crate) fn free(&self, page: PageNumber, allocated: &PageTracker) {
@@ -299,10 +327,22 @@ impl PageAllocator {
         }
     }
 
+    // A leaf, read only, where held commits or the free-page record are asked for: its checksum
+    // then does not take it writable, which writes a leaf already written out a second time
+    pub(crate) fn read_leaf(&self, page_number: PageNumber) -> Result<Option<PageImpl>> {
+        if self.mem.held_commits.is_none() && !self.mem.incremental_recovery {
+            return Ok(None);
+        }
+        let page = self.mem.get_page(page_number, PageHint::None)?;
+        Ok(matches!(page.memory()[0], LEAF | SHARING_LEAF).then_some(page))
+    }
+
+    #[inline]
     pub(crate) fn uncommitted(&self, page: PageNumber) -> bool {
         self.allocated_since_commit.contains(page)
     }
 
+    #[inline]
     pub(crate) fn get_page(&self, page_number: PageNumber, hint: PageHint) -> Result<PageImpl> {
         self.mem.get_page(page_number, hint)
     }
@@ -333,6 +373,39 @@ impl PageAllocator {
     #[inline]
     pub(crate) fn get_page_size(&self) -> usize {
         self.mem.get_page_size()
+    }
+
+    /// Lists the pages this commit took, the list's own pages among them, for the commit's header
+    /// to name. A commit with more than the longest list writes none.
+    pub(crate) fn write_commit_pages(
+        &self,
+        id: TransactionId,
+        roots: [Option<BtreeHeader>; 2],
+    ) -> Result {
+        let shards = &self.allocated_since_commit.shards;
+        let count: usize = shards
+            .iter()
+            .map(|shard| shard.0.lock().unwrap().len())
+            .sum();
+        let chains = count.div_ceil(super::commit_pages::capacity(self.get_page_size()) - 1);
+        if count + chains > super::commit_pages::LONGEST {
+            return Ok(());
+        }
+        let mut head = None;
+        for _ in 0..chains {
+            let mut page = self.allocate_lowest(self.get_page_size(), &PageTracker::ignore())?;
+            let next = head.map_or([255; 8], PageNumber::to_le_bytes);
+            page.memory_mut()[..8].copy_from_slice(&next);
+            head = Some(page.get_page_number());
+        }
+        let pages = shards.iter().flat_map(|shard| {
+            let pages = shard.0.lock().unwrap();
+            pages.iter().copied().collect::<Vec<_>>()
+        });
+        let tie = super::commit_pages::tie(id, roots);
+        super::commit_pages::write(&self.mem, head, pages.collect(), tie)?;
+        *self.mem.commit_pages.lock().unwrap() = head;
+        Ok(())
     }
 }
 
@@ -510,11 +583,6 @@ impl UnpersistedState {
         }
     }
 
-    fn take_allocations(&mut self) -> BTreeMap<TransactionId, PageNumberHashSet> {
-        self.allocation_txn.clear();
-        mem::take(&mut self.allocations)
-    }
-
     /// The pages allocated by transactions after `transaction_id`, which a savepoint restore to
     /// that point has to queue for freeing.
     fn allocations_after(&self, transaction_id: TransactionId) -> Vec<PageNumber> {
@@ -560,10 +628,6 @@ impl UnpersistedState {
         } else {
             self.data_freed.insert(transaction_id, pages);
         }
-    }
-
-    fn take_data_freed(&mut self) -> BTreeMap<TransactionId, Vec<PageNumber>> {
-        mem::take(&mut self.data_freed)
     }
 
     /// Drops the records of transactions after `transaction_id`, whose commits a savepoint restore
@@ -704,7 +768,7 @@ fn open_writer_lock_for_mode(
 pub(crate) struct TransactionalMemory {
     unpersisted: Mutex<UnpersistedState>,
     // Shared, so that a `WriterLock` can outlive this and still release its range
-    storage: Arc<PagedCachedFile>,
+    pub(super) storage: Arc<PagedCachedFile>,
     state: Mutex<InMemoryState>,
     // The number of PageMut which are outstanding
     #[cfg(debug_assertions)]
@@ -720,8 +784,24 @@ pub(crate) struct TransactionalMemory {
     needs_repair: AtomicBool,
     concurrency_mode: ConcurrencyMode,
     read_only: bool,
+    // A reader that shares the file with a live writer it takes no lock against
+    pub(crate) beside_writer: bool,
+    // Answers the oldest commit a reader this process cannot see holds. Called with no lock
+    // held: the answer is the program's code, which may begin a read
+    pub(crate) held_commits: Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>,
+    // Each one-phase commit lists the pages it took, which is all an open after a kill checks; it
+    // then counts every page taken until a sweep, in bounded steps, has found the free ones
+    pub(crate) incremental_recovery: bool,
+    pub(super) sweep: Mutex<Option<super::sweep::Sweep>>,
+    // The list the commit being made names
+    pub(super) commit_pages: Mutex<Option<PageNumber>>,
+    // The list of the commit a repairing check superseded, which the check's commit does not
+    // name: the next commit retires it with the list it supersedes
+    pub(crate) repair_superseded: Mutex<Vec<PageNumber>>,
     // The length the file may grow to; `u64::MAX` when no limit is set
     pub(crate) file_size_limit: Mutex<u64>,
+    // Only compaction steps and the close trim the file
+    pub(crate) manual_compaction: bool,
     // Held for the duration of every header file lock. Ensures in-process threads do not overlap
     // acquiring the lock. Because it's an OFD lock on a single FD, only one may take it at a time.
     // TODO: This could probably be optimized, so that multiple threads can read at once, by making
@@ -962,17 +1042,14 @@ impl TransactionalMemory {
                 Self::lock_header(storage, in_process_header_lock, concurrency_mode, false)?;
             Self::read_file_header(storage, page_size.try_into().unwrap(), &header_lock)?
         };
-        let file_len = storage.raw_file_len()?;
-        let needs_recovery =
-            unrepaired.recovery_required(file_len) || unrepaired.primary_unflushed();
-        if needs_recovery && read_only {
-            return Err(DatabaseError::RepairAborted);
-        }
-        let (mut header, _) = unrepaired.finalize(file_len)?;
+        let (mut header, needs_recovery) =
+            Self::finalize_whole_pages(storage, unrepaired, page_size, read_only)?;
         if needs_recovery {
             let _guard =
                 Self::lock_header(storage, in_process_header_lock, concurrency_mode, true)?;
-            if header.primary_unflushed {
+            // A one-phase primary stays marked until the open proves it by its list, or a repair
+            // commit replaces it: only the multi-process modes mark a two-phase one
+            if header.primary_unflushed && header.two_phase_commit {
                 // The writer that marked the primary died before its flush. Flushing first makes
                 // its header write durable, so the cleared header written below, which another
                 // process reads as soon as it lands, never shows a commit a power loss could lose.
@@ -1179,7 +1256,32 @@ impl TransactionalMemory {
         read_only: bool,
         concurrency_mode: ConcurrencyMode,
     ) -> Result<(Self, Option<Arc<WriterLock>>), DatabaseError> {
+        Self::open(
+            file,
+            allow_initialize,
+            page_size,
+            requested_region_size,
+            cache_size,
+            read_only,
+            concurrency_mode,
+            Opening::Locked,
+        )
+    }
+
+    /// As `new`, told what the open knows of a writer of the same file
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open(
+        file: Box<dyn StorageBackend>,
+        allow_initialize: bool,
+        page_size: usize,
+        requested_region_size: Option<u64>,
+        cache_size: usize,
+        read_only: bool,
+        concurrency_mode: ConcurrencyMode,
+        opening: Opening,
+    ) -> Result<(Self, Option<Arc<WriterLock>>), DatabaseError> {
         assert!(page_size.is_power_of_two() && page_size >= DB_HEADER_SIZE);
+        let beside_writer = opening != Opening::Locked;
 
         let region_size = requested_region_size.unwrap_or(MAX_USABLE_REGION_SPACE);
         let region_size = min(
@@ -1190,7 +1292,9 @@ impl TransactionalMemory {
 
         let storage = Arc::new(PagedCachedFile::new(file, page_size as u64, cache_size));
         // Dropping the storage releases whatever this took, so an open that fails below does too
-        Self::lock_for_open(&storage, read_only, concurrency_mode)?;
+        if !beside_writer {
+            Self::lock_for_open(&storage, read_only, concurrency_mode)?;
+        }
         let writer_lock = database_writer_lock_for_mode(&storage, read_only, concurrency_mode);
         // The lock the open() runs under: its own where it took one, and the handle's otherwise
         // Taken before anything is read, so that the header the open reads is the header it
@@ -1289,13 +1393,19 @@ impl TransactionalMemory {
         }
         // Given up before the read below takes it again: neither hold nests
         drop(init_guard);
-        let header = Self::read_header(
-            &storage,
-            &in_process_header_lock,
-            concurrency_mode,
-            page_size,
-            read_only,
-        )?;
+        let header = if beside_writer {
+            let lock =
+                Self::lock_header(&storage, &in_process_header_lock, concurrency_mode, false)?;
+            Self::read_beside_header(&storage, page_size, &lock, opening)?
+        } else {
+            Self::read_header(
+                &storage,
+                &in_process_header_lock,
+                concurrency_mode,
+                page_size,
+                read_only,
+            )?
+        };
 
         let layout = header.layout();
         let region_size = layout.full_region_layout().len();
@@ -1317,7 +1427,14 @@ impl TransactionalMemory {
             needs_repair: AtomicBool::new(false),
             concurrency_mode,
             read_only,
+            beside_writer,
+            held_commits: None,
+            incremental_recovery: false,
+            sweep: Mutex::new(None),
+            commit_pages: Mutex::new(None),
+            repair_superseded: Mutex::new(Vec::new()),
             file_size_limit: Mutex::new(u64::MAX),
+            manual_compaction: false,
             in_process_header_lock,
             scan_from: Mutex::new(0),
             writer_lock,
@@ -1432,7 +1549,7 @@ impl TransactionalMemory {
     /// Whether another process may commit to this file
     fn externally_writable(&self) -> bool {
         match self.concurrency_mode {
-            ConcurrencyMode::ExclusiveWriter => false,
+            ConcurrencyMode::ExclusiveWriter => self.beside_writer && !self.incremental_recovery,
             ConcurrencyMode::SingleWriter => self.read_only,
             ConcurrencyMode::MultiWriter => true,
         }
@@ -1445,7 +1562,11 @@ impl TransactionalMemory {
     ) -> Result<(TransactionId, Option<BtreeHeader>)> {
         let unrepaired = Self::read_file_header(&self.storage, self.page_size, header)
             .map_err(DatabaseError::into_storage_error_or_corrupted)?;
-        let file_header = unrepaired.finalize_transaction_slots()?;
+        let file_header = if self.beside_writer {
+            unrepaired.finalize_beside_writer()?
+        } else {
+            unrepaired.finalize_transaction_slots()?
+        };
         // The previous commit while the primary's writer has not flushed it yet
         let slot = file_header.published_slot();
         self.storage.update_transaction_id(slot.transaction_id);
@@ -1518,6 +1639,59 @@ impl TransactionalMemory {
         Ok(true)
     }
 
+    /// The header an open that takes no lock reads. Beside a writer, the commit the live rule
+    /// serves; alone, the newest commit as a writer's open takes it after a kill, against the
+    /// file's whole pages, for the proof
+    fn read_beside_header(
+        storage: &PagedCachedFile,
+        page_size: usize,
+        lock: &HeaderGuard<'_>,
+        opening: Opening,
+    ) -> Result<DatabaseHeader, DatabaseError> {
+        let header = Self::read_file_header(storage, page_size.try_into().unwrap(), lock)?;
+        Ok(match opening {
+            Opening::Alone => {
+                let end = Self::whole_pages(storage, &header, page_size)?;
+                header.finalize(end)?.0
+            }
+            Opening::BesideWriter | Opening::Locked => header.finalize_beside_writer()?,
+        })
+    }
+
+    /// Moves a reader beside the writer to the newest synced commit in the file, which it then
+    /// checks by its list. Returns whether it moved.
+    pub(crate) fn load_newest_commit(&self) -> Result<bool> {
+        let header = {
+            let _lock = self.lock_header_shared()?;
+            // A header mid-write is skipped: used once two reads agree, else the reader stays put
+            let read = || self.storage.read_direct(0, DB_HEADER_SIZE);
+            let (mut reads, mut left) = ((read()?, read()?), 2);
+            while reads.0 != reads.1 && left > 0 {
+                (reads, left) = ((reads.1, read()?), left - 1);
+            }
+            if reads.0 != reads.1 {
+                return Ok(false);
+            }
+            UnrepairedDatabaseHeader::from_bytes(&reads.0, self.page_size)
+                .map_err(DatabaseError::into_storage_error_or_corrupted)?
+                .finalize_beside_writer()
+        };
+        // Only forward: a header naming no newer whole commit leaves the reader where it is
+        let Ok(header) = header else { return Ok(false) };
+        let mut state = self.state.lock().unwrap();
+        if header.primary_slot().transaction_id <= state.header.primary_slot().transaction_id {
+            return Ok(false);
+        }
+        // The writer may since have rewritten any page no commit read so far reaches
+        self.storage.invalidate_cache_all();
+        state.header = header;
+        Ok(true)
+    }
+
+    pub(crate) fn commit_pages_head(&self) -> (Option<PageNumber>, u128) {
+        super::commit_pages::list(self.state.lock().unwrap().header.primary_slot())
+    }
+
     pub(crate) fn begin_writable(&self) -> Result {
         let header_lock = self.lock_header_exclusive()?;
         let mut state = self.state.lock().unwrap();
@@ -1530,6 +1704,11 @@ impl TransactionalMemory {
     /// Whether another process may have this database open while one process writes.
     pub(crate) fn concurrency_mode(&self) -> ConcurrencyMode {
         self.concurrency_mode
+    }
+
+    /// Runs `read` on the header this handle holds
+    pub(super) fn header<T>(&self, read: impl FnOnce(&mut DatabaseHeader) -> T) -> T {
+        read(&mut self.state.lock().unwrap().header)
     }
 
     pub(crate) fn used_two_phase_commit(&self) -> bool {
@@ -1555,17 +1734,50 @@ impl TransactionalMemory {
             return false;
         }
         state.header.swap_primary_slot();
+        state.header.primary_unflushed = false;
         true
     }
 
     // Replaces the in-memory allocator state with a fresh, empty one sized to the current
     // layout. The caller is responsible for repopulating it by marking reachable pages allocated.
     pub(crate) fn reset_allocator_state(&self) -> Result<()> {
+        // The rebuilt state stands for whatever a sweep had yet to find
+        *self.sweep.lock().or_poisoned()? = None;
         let mut state = self.state.lock().unwrap();
+        state.recovery_end = 0;
         state.allocators = AllocatorState::Loaded(Allocators::new(state.header.layout()));
         #[cfg(debug_assertions)]
         self.allocated_pages.lock().unwrap().clear();
 
+        Ok(())
+    }
+
+    /// After a kill, with the newest commit proved and synced: every page counts as taken until
+    /// the sweep has found the free ones.
+    pub(crate) fn start_recovery(&self) -> Result {
+        let mut state = self.state.lock().unwrap();
+        let layout = state.header.layout();
+        state.allocators = AllocatorState::Loaded(Allocators::with_taken(layout, true));
+        state.header.recovery_required = false;
+        let slot = state.header.primary_slot();
+        let list = super::commit_pages::list(slot);
+        let sweep = super::sweep::Sweep::new(layout, [slot.user_root, slot.system_root], list);
+        state.recovery_end = layout.len();
+        drop(state);
+        *self.sweep.lock().unwrap() = Some(sweep);
+        Ok(())
+    }
+
+    pub(super) fn end_recovery(&self) -> Result {
+        self.state.lock().or_poisoned()?.recovery_end = 0;
+        Ok(())
+    }
+
+    // Frees an order-0 page the sweep found nothing reaches
+    pub(super) fn free_swept(&self, region: u32, page: u32) -> Result {
+        let mut state = self.state.lock().or_poisoned()?;
+        let order = state.get_region_mut(region).free(page, 0);
+        state.get_region_tracker_mut().mark_free(order, region);
         Ok(())
     }
 
@@ -1633,11 +1845,30 @@ impl TransactionalMemory {
     // The freed tables name pages that no page walk ever reads, so this is the only place those
     // page numbers are validated.
     pub(crate) fn mark_page_allocated(&self, page_number: PageNumber) -> Result<()> {
-        Self::check_page_order(page_number)?;
         let mut state = self.state.lock().or_poisoned()?;
         // Unlike the read path, this is only reached while rebuilding the allocator state, and the
         // state lock is already held, so validating against the layout costs nothing here
-        let layout = state.header.layout();
+        Self::check_page_in(state.header.layout(), page_number)?;
+
+        let allocator = state.get_region_mut(page_number.region);
+        if !allocator.record_alloc(page_number.page_index, page_number.page_order) {
+            return Err(StorageError::Corrupted(format!(
+                "Page {page_number:?} overlaps a page that is already allocated"
+            )));
+        }
+        #[cfg(debug_assertions)]
+        assert!(self.allocated_pages.lock().unwrap().insert(page_number));
+
+        Ok(())
+    }
+
+    pub(super) fn validate_page(&self, page_number: PageNumber) -> Result {
+        Self::check_page_in(self.get_layout(), page_number)
+    }
+
+    // That the page lies inside the layout
+    pub(super) fn check_page_in(layout: DatabaseLayout, page_number: PageNumber) -> Result {
+        Self::check_page_order(page_number)?;
         if page_number.region >= layout.num_regions() {
             return Err(StorageError::Corrupted(format!(
                 "Page {page_number:?} is in region {}, but the database has {} region(s)",
@@ -1653,23 +1884,19 @@ impl TransactionalMemory {
                 "Page {page_number:?} extends past the end of its region, which has {region_pages} pages"
             )));
         }
-
-        let allocator = state.get_region_mut(page_number.region);
-        if !allocator.record_alloc(page_number.page_index, page_number.page_order) {
-            return Err(StorageError::Corrupted(format!(
-                "Page {page_number:?} overlaps a page that is already allocated"
-            )));
-        }
-        #[cfg(debug_assertions)]
-        assert!(self.allocated_pages.lock().unwrap().insert(page_number));
-
         Ok(())
     }
 
     /// Writes the header under the caller's exclusive header hold, which is what keeps another
     /// process from reading it torn where the file is shared.
+    // Whether another process reads this file's header as it is written: a shared file, or one
+    // whose writer is told which commits outside readers hold
+    fn read_as_written(&self) -> bool {
+        self.concurrency_mode.is_multi_process_writable() || self.held_commits.is_some()
+    }
+
     fn write_header(&self, header: &DatabaseHeader, _header_lock: &HeaderGuard<'_>) -> Result {
-        if self.concurrency_mode.is_multi_process_writable() {
+        if self.read_as_written() {
             // Written directly rather than through the write buffer, so that the hold covers the
             // bytes reaching the file
             return self.storage.write_direct(0, &header.to_bytes(true));
@@ -1839,8 +2066,16 @@ impl TransactionalMemory {
     pub(crate) fn is_allocated(&self, page: PageNumber) -> bool {
         #[cfg(debug_assertions)]
         {
+            // While the sweep runs, a page of the file it began on may be in use unmarked
+            let end = self.state.lock().unwrap().recovery_end;
             let allocated = self.allocated_pages.lock().unwrap();
-            allocated.contains(&page)
+            let at = page.address_range(
+                self.page_size.into(),
+                self.region_size,
+                self.region_header_with_padding_size,
+                self.page_size,
+            );
+            allocated.contains(&page) || at.start < end
         }
         #[cfg(not(debug_assertions))]
         {
@@ -1861,12 +2096,13 @@ impl TransactionalMemory {
         // All mutable pages must be dropped, this ensures that when a transaction completes
         // no more writes can happen to the pages it allocated. Thus it is safe to make them visible
         // to future read transactions
+        let commit_pages = self.commit_pages.lock().unwrap().take();
         self.debug_assert_no_dirty_pages();
         self.storage.check_io_errors()?;
 
         let mut state = self.state.lock().unwrap();
         // Trim surplus file space, before finalizing the commit
-        let shrunk = if !matches!(shrink_policy, ShrinkPolicy::Never) {
+        let shrunk = if !matches!(shrink_policy, ShrinkPolicy::Never) && state.recovery_end == 0 {
             Self::try_shrink(&mut state, matches!(shrink_policy, ShrinkPolicy::Maximum))?
         } else {
             false
@@ -1883,11 +2119,17 @@ impl TransactionalMemory {
         );
 
         let old_transaction_id = header.secondary_slot().transaction_id;
-        header.write_secondary_slot(transaction_id, data_root, system_root);
+        let listing = Listing::of(self.incremental_recovery, commit_pages);
+        header.write_secondary_slot(transaction_id, data_root, system_root, listing);
+        if Self::syncs_first(listing) {
+            self.storage.flush()?;
+        } else if self.held_commits.is_some() || self.incremental_recovery {
+            self.storage.flush_write_buffer()?;
+        }
 
         // A hold of its own covers one write and not the flush between them, where the caller
         // lends none
-        {
+        if self.writes_slot_first(two_phase) {
             let hold = self.header_hold(header_lock)?;
             self.write_header(&header, &hold)?;
         }
@@ -1905,7 +2147,7 @@ impl TransactionalMemory {
         // it durable, so in the multi-process modes it also marks the primary unflushed. A second
         // write clears the mark once the flush is done; until then the other processes serve the
         // previous commit.
-        let shared = self.concurrency_mode.is_multi_process_writable();
+        let shared = self.read_as_written() || self.incremental_recovery;
         header.primary_unflushed = shared;
 
         // Write the new header to disk
@@ -1933,6 +2175,7 @@ impl TransactionalMemory {
         // Everything this stood in for is now durable: durable_commit() flushed the allocation
         // records to DATA_ALLOCATED_TABLE before reaching here.
         self.unpersisted.lock().unwrap().clear();
+        self.repair_superseded.lock().or_poisoned()?.clear();
 
         let mut state = self.state.lock().unwrap();
         assert_eq!(
@@ -1965,10 +2208,11 @@ impl TransactionalMemory {
         self.unpersisted.lock().unwrap().extend(newly_unpersisted);
         self.storage.write_barrier();
 
+        let listing = Listing::of(self.incremental_recovery, None);
         let mut state = self.state.lock().unwrap();
         state
             .header
-            .write_secondary_slot(transaction_id, data_root, system_root);
+            .write_secondary_slot(transaction_id, data_root, system_root, listing);
         state.read_from_secondary = true;
 
         Ok(())
@@ -2222,10 +2466,9 @@ impl TransactionalMemory {
             .record_allocations(transaction_id, pages);
     }
 
-    pub(crate) fn take_unpersisted_allocations(
-        &self,
-    ) -> BTreeMap<TransactionId, PageNumberHashSet> {
-        self.unpersisted.lock().unwrap().take_allocations()
+    // A copy: the durable commit that writes them out clears them once it is published
+    pub(crate) fn unpersisted_allocations(&self) -> BTreeMap<TransactionId, PageNumberHashSet> {
+        self.unpersisted.lock().unwrap().allocations.clone()
     }
 
     pub(crate) fn record_post_commit_allocations(
@@ -2300,8 +2543,9 @@ impl TransactionalMemory {
         transaction_ids
     }
 
-    pub(crate) fn take_unpersisted_data_freed(&self) -> BTreeMap<TransactionId, Vec<PageNumber>> {
-        self.unpersisted.lock().unwrap().take_data_freed()
+    // A copy, as `unpersisted_allocations()`
+    pub(crate) fn unpersisted_data_freed(&self) -> BTreeMap<TransactionId, Vec<PageNumber>> {
+        self.unpersisted.lock().unwrap().data_freed.clone()
     }
 
     pub(crate) fn drop_unpersisted_data_freed_after(&self, transaction_id: TransactionId) {
@@ -2565,7 +2809,7 @@ impl TransactionalMemory {
         // open would fail with "File truncated below stored layout" even though the previous
         // durable state was intact. This mirrors the shrink path, which reduces the file only
         // after the smaller layout is durable.
-        self.storage.sync_file()?;
+        self.sync_growth()?;
 
         state.allocators_mut().resize_to(new_layout);
         state.header.set_layout(new_layout);
@@ -2640,6 +2884,7 @@ impl TransactionalMemory {
     pub(crate) fn close(&self, writer_lock: Option<&Arc<WriterLock>>) -> Result {
         let shutdown_result = match writer_lock {
             Some(_held) => self.flush_shutdown_header(),
+            None if self.incremental_recovery => self.storage.flush(),
             None => Ok(()),
         };
         // The backend's close() contract guarantees it is called exactly once, so it must be

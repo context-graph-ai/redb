@@ -1,11 +1,12 @@
 use crate::sync::Mutex;
-use crate::tree_store::btree::{PagePath, UntypedBtree, UntypedBtreeMut, btree_stats};
+use crate::tree_store::btree::{LeafVisitor, UntypedBtree, UntypedBtreeMut, btree_stats};
 use crate::tree_store::btree_base::{
     BRANCH, BranchAccessor, BranchMutator, Checksum, DEFERRED, LEAF, LeafAccessor, LeafPageMut,
     MAX_BTREE_DEPTH, PageType, SHARING_LEAF,
 };
 use crate::tree_store::btree_pack::pack_tree;
 use crate::tree_store::multimap_btree::DynamicCollectionType::{Inline, SubtreeV2};
+use crate::tree_store::page_store::Listed;
 use crate::tree_store::{
     AllPageNumbersBtreeIter, BtreeHeader, BtreeStats, Page, PageAllocator, PageHint, PageNumber,
     PageNumberHashMap, PageResolver, PageTracker, RawBtree,
@@ -161,6 +162,7 @@ pub(super) fn verify_tree_and_subtree_checksums(
     value_size: Option<usize>,
     mem: PageResolver,
     hint: PageHint,
+    listed: Option<&Listed>,
 ) -> Result<bool> {
     if let Some(header) = root {
         if !RawBtree::new(
@@ -170,7 +172,7 @@ pub(super) fn verify_tree_and_subtree_checksums(
             mem.clone(),
             hint,
         )
-        .verify_checksum()?
+        .verify_listed(listed, &mut |_| Ok(true))?
         {
             return Ok(false);
         }
@@ -188,7 +190,7 @@ pub(super) fn verify_tree_and_subtree_checksums(
                     mem.clone(),
                     hint,
                 )
-                .verify_checksum()?
+                .verify_listed(listed, &mut |_| Ok(true))?
                 {
                     return Ok(false);
                 }
@@ -432,7 +434,7 @@ pub(super) fn finalize_tree_and_subtree_checksums(
     Ok(root)
 }
 
-fn parse_subtree_roots<T: Page>(
+pub(super) fn parse_subtree_roots<T: Page>(
     page: &T,
     fixed_key_size: Option<usize>,
     fixed_value_size: Option<usize>,
@@ -484,11 +486,14 @@ impl UntypedMultiBtree {
         }
     }
 
-    // Applies visitor to pages in the tree
-    pub(super) fn visit_all_pages<F>(&self, mut visitor: F) -> Result
-    where
-        F: FnMut(&PagePath) -> Result,
-    {
+    // Walks the tree and the subtrees its leaves hold, in order from `from`: every leaf of the
+    // tree is read, for its subtrees. `visitor` is told each page and a subtree leaf it read, and
+    // returns false to stop there
+    pub(super) fn visit_pages_from(
+        &self,
+        (from, checked): (&[u32], bool),
+        visitor: &mut LeafVisitor<'_>,
+    ) -> Result<Option<Vec<u32>>> {
         let tree = UntypedBtree::new(
             self.root,
             self.mem.clone(),
@@ -496,33 +501,33 @@ impl UntypedMultiBtree {
             self.key_width,
             UntypedDynamicCollection::fixed_width_with(self.value_width),
         );
-        tree.visit_all_pages(|path| {
-            visitor(path)?;
-            let page = self.mem.get_page(path.page_number(), self.hint)?;
-            match PageType::from_page(&page)? {
-                PageType::Leaf => {
-                    for header in parse_subtree_roots(&page, self.key_width, self.value_width)? {
-                        let subtree = UntypedBtree::new(
-                            Some(header),
-                            self.mem.clone(),
-                            self.hint,
-                            self.value_width,
-                            <() as Value>::fixed_width(),
-                        );
-                        subtree.visit_all_pages(|subpath| {
-                            let full_path = path.with_subpath(subpath);
-                            visitor(&full_path)
-                        })?;
-                    }
-                }
-                PageType::Branch => {
-                    // No-op. The tree.visit_pages() call will process this sub-tree
+        tree.visit_pages_from(from, checked, &mut |path, read, page, position| {
+            let Some(page) = page else {
+                *read = true;
+                return Ok((!visitor(path, read, None)?).then(|| position.to_vec()));
+            };
+            let (&first, rest) = position.split_first().unwrap_or((&0, &[]));
+            let roots = parse_subtree_roots(page, self.key_width, self.value_width)?;
+            for (i, header) in roots.into_iter().enumerate().skip(first as usize) {
+                let subtree = UntypedBtree::new(
+                    Some(header),
+                    self.mem.clone(),
+                    self.hint,
+                    self.value_width,
+                    <() as Value>::fixed_width(),
+                );
+                let from = if i == first as usize { rest } else { &[] };
+                let at = subtree.visit_pages_from(from, checked, &mut |p, read, page, from| {
+                    let page = page.map(|p| p.memory());
+                    Ok((!visitor(&path.with_subpath(p), read, page)?).then(|| from.to_vec()))
+                })?;
+                if let Some(mut at) = at {
+                    at.insert(0, u32::try_from(i).unwrap());
+                    return Ok(Some(at));
                 }
             }
-            Ok(())
-        })?;
-
-        Ok(())
+            Ok(None)
+        })
     }
 }
 

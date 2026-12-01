@@ -14,10 +14,76 @@ other builds").
 
 ## What a program gets
 
+- With one option, pages are written before the header that names them, so a reader in another
+  process can follow a writer that is still running.
 - Damage to a page is reported as damage, not trusted.
 - A size limit refuses the one write that needs room while the store carries on.
+- With one option, an open after a kill proves the last commit from a list of the pages it took,
+  instead of reading the whole file.
 - A program can read a table's size, a write transaction's own uncommitted tables, and a range of
   keys without copying more than it needs.
+
+## Reading a file while its writer has it open
+
+Promise: a reader in another process works while the writer runs, and never sees a commit that is
+not yet synced.
+
+- `Builder::open_beside_writer_with_backend` is new. It opens an existing database for reading
+  through a backend, whether or not another handle, in this process or another, has it open for
+  writing. It takes no lock and repairs and writes nothing; whoever supplies the backend answers for
+  there being at most one writer. Each `begin_read()` on the returned `ReadOnlyDatabase` reads the
+  newest commit that is synced on disk when it is called. When the newest commit is not synced yet,
+  or its header is damaged, it reads the commit before it. It is never given a commit that is still
+  marked as not yet synced, whatever options it was opened with.
+- `Builder::open_alone_with_backend` is new. It opens as `open_beside_writer_with_backend` does,
+  for a caller that states that no writer has the file open, or starts one, while the open runs. It
+  takes no lock and writes nothing, so the caller must keep writers out itself. It takes the newest
+  commit as a writer's open after a kill would, and proves it. A commit still marked as not yet
+  synced is synced first, and the open is refused if that sync fails.
+- `ReadTransaction::commit_id` is new. It returns the id of the commit a read transaction reads.
+  Ids rise with every commit of a file, and two transactions that read the same commit give the same
+  id.
+- `Builder::set_held_commits_callback` is new. It tells a database opened for writing which commits
+  readers it cannot see still hold. Before the writer reuses pages that a commit freed, it calls the
+  given function, which answers the id of the oldest commit such a reader holds, or `None` when none
+  is held. No page that this commit or a later one can reach is reused. The function is called while
+  a commit is in progress, so it must not wait on that commit.
+
+Switched on by: `Builder::set_held_commits_callback`. A database opened without it does none of the
+following. With it:
+
+- the writer asks which commits are held before it reuses freed pages;
+- a commit writes all its pages to the file before it writes the header that names them, and then
+  syncs once; a commit that grows the file also syncs after each growth, as upstream does;
+- the header is written twice: first marked "not yet synced", which makes a reader serve the
+  previous commit meanwhile, then with the mark cleared once the sync is done;
+- the pages of the system tables that a commit frees are freed by a later commit, behind the held
+  commits, as any other freed page is;
+- a write transaction does not run the pass that frees pages after publication, because that pass
+  would free what readers outside the process may still hold.
+
+`Builder::open_beside_writer_with_backend` and `ReadTransaction::commit_id` need no option. Opening
+beside a writer is a call a program makes on purpose.
+
+Boundary: the held-commits callback is for a database with one exclusive writer. The open refuses
+it together with upstream's shared-file modes (`ConcurrencyMode::SingleWriter` and
+`ConcurrencyMode::MultiWriter`).
+
+Boundary: a reader beside the writer reads the file's header until two reads in a row agree, at most
+four reads. If none agree it stays on the commit it has. Opening beside a writer on a file that has
+no header returns an error.
+
+Boundary: a program that reads beside a writer announces its hold through the held-commits callback
+before it begins the read. A reader that begins first can be given the commit before, or a damage
+error, if the writer frees that commit's pages meanwhile.
+
+Boundary: the "not yet synced" mark is written only by a commit of a database with a held-commits
+callback, with incremental recovery (see "Fast open after a kill"), or in a shared-file mode. After a kill that left the mark set, readers beside the
+writer answer from the commit before it. They go on doing so until a writer has opened the file and
+proved the commit (see "Fast open after a kill"), which syncs it and clears the mark in the file.
+From then on readers answer from that commit, without the writer committing anything. A reader
+opened with `open_alone_with_backend` does not wait: it syncs the marked
+commit and answers from it, and leaves the mark in the file.
 
 ## Refusing growth, and failed reads
 
@@ -151,12 +217,79 @@ writes that upstream does not each carry a mark, so that upstream never reads th
   writes 1. Byte 1 holds the count of shared bytes and is read only on that type. Upstream does not
   know the type: it opens the file and reads the rows of every other leaf, and a call that reaches
   such a leaf fails with an error or a panic, never with a wrong row.
+- A header slot written with fast open on (see "Fast open after a kill") holds the eight bytes
+  `pagelist` at bytes 88 to 95, then the first page of the commit's page list, or eight bytes of
+  0xFF when it has none. Upstream writes zeros there and ignores them. A slot without the mark names
+  no list, so with fast open this fork proves a commit upstream wrote by every page it reaches.
+
 A file whose keys share nothing, or that holds no `&[u8]` keys, stays readable and writable by
 upstream. Do not expect this fork's file to match upstream's byte for byte.
 
 Bytes 3840 to 4095 of page 0 are contextdb's. The header ends at byte 320 and the first region starts
 at the page size, 4096 by default; this fork never writes or reads the bytes between, and contextdb
 keeps its store format lines there.
+
+## Fast open after a kill
+
+Promise: after a kill, the database opens at once on the last commit it can prove, and the free
+pages are found afterwards, a bounded step at a time.
+
+- `Builder::set_incremental_recovery(true)` is new. Each commit that is not two-phase writes the
+  list of the pages it took, in pages of its own, and its header names the first of them. The commit
+  writes its pages, the list among them, to the file before it writes the header, and still takes
+  one sync; a growth of the file takes no sync of its own. Without a held-commits callback the new
+  header slot is first written on its own, so the header is written three times. Each list page's
+  checksum is tied to its commit, so an older commit's list never proves a newer one.
+- An open of a file that has no saved free-page map checks the last commit by the pages on its
+  list, instead of reading every page of the file. If a page on the list fails its checksum, the
+  list is damaged, or a list entry is repeated or out of order, or the chain of list pages loops,
+  the open falls back to the commit before it. When the dropped commit's mark was clear, it had
+  returned, and `Database::opened_past_damaged_commit()` answers true for the life of the handle.
+- Every page of the file then counts as taken until `Database::recovery_step(allowance)` has
+  found the free ones. Each call looks at up to `allowance` pages, waits for a write transaction
+  to end, and returns how many are left; it returns 0 when none are. The sweep first marks every
+  page the commit reaches: its tables, the pages its freed-page tables hold back, and its list.
+  Only when that is done does it free the pages nothing reaches. So until the marking has ended,
+  none of the pages the file held at the open is handed out; new writes meanwhile take new room,
+  and the file grows in steps of 4 MiB. Pages freed by earlier commits are not released
+  while the sweep runs.
+- `Database::recovery_state()` returns the pages left to look at (`None` when no sweep runs), the
+  file's length, and the length it may grow to (`u64::MAX` when there is no size limit).
+- `Database::check_integrity` also checks the newest commit's list: a damaged list makes it answer
+  false and repair. While the sweep runs, a whole store answers true; a write that a panic dropped
+  during the sweep makes it answer false. Its repair ends the sweep.
+- A sweep that meets damage returns `StorageError::Corrupted` and does so again on every later call;
+  it frees nothing, because pages are freed only after the marking has ended.
+- A clean close finishes the sweep before it saves the free-page map. A close writes no commit when
+  nothing is pending. If the size limit refuses the
+  room that save needs, the close succeeds and leaves the file to the next open's sweep.
+- A reader opened with `open_beside_writer_with_backend` and this option checks each new commit it
+  is given by its list before reading it, and falls back to the commit before it in the same way.
+  It never moves to a newer commit still marked. Its own `opened_past_damaged_commit()` can answer
+  true with nothing damaged when a writer had the file open during the check, since a commit the
+  writer replaced meanwhile fails the same way, and the answer then stays until the reader checks
+  a newer commit, after the writer has closed too. It means damage when the caller knows no writer
+  had the file open.
+- `Durability::None` is refused while this option is on. A write transaction does not run the pass
+  that frees pages after publication. The pages of the list of the commit a commit supersedes are
+  freed like the system tables' pages: by a later commit.
+
+Switched on by: `set_incremental_recovery(true)`; it defaults to `false`. Without it none of this
+is done. A commit that is two-phase writes no list, and an open that finds a saved free-page map
+uses it as upstream does. The option is refused with a shared-file mode
+(`ConcurrencyMode::SingleWriter` or `ConcurrencyMode::MultiWriter`), on the writer's open and on
+every read-only open.
+
+Boundary: only a commit whose mark was clear is reported, a damaged header slot among them; a
+marked commit is dropped silently, and so is a commit that returned just before a power cut whose
+clearing write was lost. A two-phase commit is not read at open, and a damaged two-phase header
+slot refuses the open with `StorageError::Corrupted`, as does a commit before that cannot be
+proved. Damage below what an open reads is reported when the page is read only with
+`Builder::set_verify_on_read(true)`; with it off, the default, the page is handed out as it is.
+
+Boundary: a commit that names no list syncs its pages before its header, one sync more than
+without this option. That is a commit that took more than 65,536 pages (the list's own pages
+counted), and a two-phase commit, such as the one a close writes to save the free-page map.
 
 ## Staying current with upstream
 

@@ -1,10 +1,10 @@
 use crate::sync::Mutex;
-use crate::tree_store::btree::{PagePath, UntypedBtree, UntypedBtreeMut};
+use crate::tree_store::btree::{LeafVisitor, PagePath, UntypedBtree, UntypedBtreeMut};
 use crate::tree_store::btree_base::DEFERRED;
 use crate::tree_store::btree_pack::pack_tree;
 use crate::tree_store::multimap_btree::{UntypedMultiBtree, pack_subtrees, relocate_subtrees};
 use crate::tree_store::{
-    BtreeHeader, DynamicCollection, PageAllocator, PageHint, PageNumber, PageNumberHashMap,
+    BtreeHeader, DynamicCollection, Page, PageAllocator, PageHint, PageNumber, PageNumberHashMap,
     PageResolver,
 };
 use crate::{Key, Result, TableError, TypeName, Value};
@@ -198,40 +198,42 @@ impl InternalTableDefinition {
         &self,
         mem: PageResolver,
         hint: PageHint,
-        visitor: F,
+        mut visitor: F,
     ) -> Result
     where
         F: FnMut(&PagePath) -> Result + 'a,
     {
-        match self {
-            InternalTableDefinition::Normal {
-                table_root,
-                fixed_key_size,
-                fixed_value_size,
-                ..
-            } => {
-                let tree =
-                    UntypedBtree::new(*table_root, mem, hint, *fixed_key_size, *fixed_value_size);
-                tree.visit_all_pages(visitor)?;
+        self.visit_pages_from(mem, hint, (&[], false), &mut |path, _, page| {
+            if page.is_none() {
+                visitor(path)?;
             }
-            InternalTableDefinition::Multimap {
-                table_root,
-                fixed_key_size,
-                fixed_value_size,
-                ..
-            } => {
-                let tree = UntypedMultiBtree::new(
-                    *table_root,
-                    mem,
-                    hint,
-                    *fixed_key_size,
-                    *fixed_value_size,
-                );
-                tree.visit_all_pages(visitor)?;
-            }
-        }
+            Ok(true)
+        })
+        .map(drop)
+    }
 
-        Ok(())
+    // The table's walk, from the position `from`, as `UntypedMultiBtree::visit_pages_from`
+    pub(crate) fn visit_pages_from(
+        &self,
+        mem: PageResolver,
+        hint: PageHint,
+        (from, checked): (&[u32], bool),
+        visitor: &mut LeafVisitor<'_>,
+    ) -> Result<Option<Vec<u32>>> {
+        let (root, key) = (self.private_get_root(), self.private_get_fixed_key_size());
+        let value = self.private_get_fixed_value_size();
+        match self.get_type() {
+            TableType::Normal => UntypedBtree::new(root, mem, hint, key, value).visit_pages_from(
+                from,
+                checked,
+                &mut |path, read, page, at| {
+                    let page = page.map(|p| p.memory());
+                    Ok((!visitor(path, read, page)?).then(|| at.to_vec()))
+                },
+            ),
+            TableType::Multimap => UntypedMultiBtree::new(root, mem, hint, key, value)
+                .visit_pages_from((from, checked), visitor),
+        }
     }
 
     pub(crate) fn relocate_tree(
@@ -345,14 +347,14 @@ impl InternalTableDefinition {
         }
     }
 
-    fn private_get_fixed_key_size(&self) -> Option<usize> {
+    pub(super) fn private_get_fixed_key_size(&self) -> Option<usize> {
         match self {
             InternalTableDefinition::Normal { fixed_key_size, .. }
             | InternalTableDefinition::Multimap { fixed_key_size, .. } => *fixed_key_size,
         }
     }
 
-    fn private_get_fixed_value_size(&self) -> Option<usize> {
+    pub(super) fn private_get_fixed_value_size(&self) -> Option<usize> {
         match self {
             InternalTableDefinition::Normal {
                 fixed_value_size, ..

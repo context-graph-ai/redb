@@ -1,13 +1,14 @@
 use crate::db::TransactionGuard;
 use crate::error::{LockResultExt, TableError};
 use crate::sync::Mutex;
-use crate::tree_store::btree::{PagePath, UntypedBtreeMut, btree_stats};
-use crate::tree_store::btree_base::BtreeHeader;
+use crate::tree_store::btree::{PagePath, UntypedBtree, UntypedBtreeMut, btree_stats};
+use crate::tree_store::btree_base::{BtreeHeader, LeafAccessor};
 use crate::tree_store::multimap_btree::{
     finalize_tree_and_subtree_checksums, verify_tree_and_subtree_checksums,
 };
+use crate::tree_store::page_store::Listed;
 use crate::tree_store::{
-    Btree, BtreeCursorRange, BtreeMut, InternalTableDefinition, PageAllocator, PageHint,
+    Btree, BtreeCursorRange, BtreeMut, InternalTableDefinition, Page, PageAllocator, PageHint,
     PageNumber, PageNumberHashMap, PageNumberHashSet, PageResolver, PageTracker, RawBtree,
     TableType, multimap_btree_stats,
 };
@@ -43,6 +44,61 @@ impl PageListMut {
     pub(crate) fn clear(&mut self) {
         self.data[..size_of::<u16>()].fill(0);
     }
+}
+
+pub(crate) type CatalogVisitor<'v> =
+    dyn FnMut(Option<&str>, &PagePath, &mut bool, Option<&[u8]>) -> Result<bool> + 'v;
+// A table's root and length, set since the catalog was written
+pub(crate) type TableUpdates = BTreeMap<String, (Option<BtreeHeader>, u64, bool)>;
+
+// Walks the catalog rooted at `root` and the tables it names in order, from `from`: the table the
+// walk is in and the position in the catalog, followed by the one in that table. The visitor is
+// given each table's name, `None` for the catalog's own pages, which are always read, and returns
+// false to stop. The tables reached go into `tables`, with their `updates`. Returns the stop
+pub(crate) fn visit_tables_from(
+    root: Option<BtreeHeader>,
+    (mem, hint, updates): (PageResolver, PageHint, &TableUpdates),
+    from: (Option<&str>, &[u32]),
+    tables: &mut BTreeMap<String, InternalTableDefinition>,
+    visitor: &mut CatalogVisitor<'_>,
+) -> Result<Option<(Option<String>, Vec<u32>)>> {
+    let (keys, values) = (
+        <&str>::fixed_width(),
+        InternalTableDefinition::fixed_width(),
+    );
+    let tree = UntypedBtree::new(root, mem.clone(), hint, keys, values);
+    let mut name = None;
+    let stopped = tree.visit_pages_from(from.1, true, &mut |path, read, page, position| {
+        let Some(page) = page else {
+            *read = true;
+            return Ok((!visitor(None, path, read, None)?).then(|| position.to_vec()));
+        };
+        let leaf = LeafAccessor::new(page.memory(), keys, values);
+        for entry in (0..leaf.num_pairs()).map(|i| leaf.entry(i).unwrap()) {
+            let key = <&str>::from_bytes(entry.key());
+            if from.0.is_some_and(|start| key < start) {
+                continue;
+            }
+            let mut definition = InternalTableDefinition::from_bytes(entry.value());
+            if let Some((root, length, _)) = updates.get(key) {
+                definition.set_header(*root, *length);
+            }
+            let at = if from.0 == Some(key) { position } else { &[] };
+            let at = definition.visit_pages_from(
+                mem.clone(),
+                hint,
+                (at, true),
+                &mut |p, read, page| visitor(Some(key), &path.with_subpath(p), read, page),
+            )?;
+            tables.insert(key.into(), definition);
+            if at.is_some() {
+                name = Some(key.into());
+                return Ok(at);
+            }
+        }
+        Ok(None)
+    })?;
+    Ok(stopped.map(|position| (name, position)))
 }
 
 pub struct TableNameIter {
@@ -92,54 +148,62 @@ impl TableTree {
         self.tree.transaction_guard()
     }
 
-    pub(crate) fn verify_checksums(&self) -> Result<bool> {
-        if !self.tree.verify_checksum()? {
-            return Ok(false);
-        }
-
-        for entry in self.tree.range::<RangeFull, &str>(&(..))? {
-            let entry = entry?;
-            let definition = entry.value();
-            match definition {
-                InternalTableDefinition::Normal {
-                    table_root,
-                    fixed_key_size,
-                    fixed_value_size,
-                    ..
-                } => {
-                    if let Some(header) = table_root
-                        && !RawBtree::new(
-                            Some(header),
-                            fixed_key_size,
-                            fixed_value_size,
-                            self.mem.clone(),
-                            self.tree.hint(),
-                        )
-                        .verify_checksum()?
-                    {
-                        return Ok(false);
-                    }
-                }
-                InternalTableDefinition::Multimap {
-                    table_root,
-                    fixed_key_size,
-                    fixed_value_size,
-                    ..
-                } => {
-                    if !verify_tree_and_subtree_checksums(
+    // With `listed`, of the pages a commit lists alone. Each table is checked from the leaf that
+    // names it, so the check holds one path of the table tree and no other copy of its pages
+    pub(crate) fn verify_checksums(
+        root: Option<BtreeHeader>,
+        mem: PageResolver,
+        listed: Option<&Listed>,
+    ) -> Result<bool> {
+        let (key, value) = (
+            <&str>::fixed_width(),
+            InternalTableDefinition::fixed_width(),
+        );
+        let tree = RawBtree::new(root, key, value, mem.clone(), PageHint::None);
+        tree.verify_listed(listed, &mut |page| {
+            let entries = LeafAccessor::new(page.memory(), key, value);
+            for i in 0..entries.num_pairs() {
+                match InternalTableDefinition::from_bytes(entries.entry(i).unwrap().value()) {
+                    InternalTableDefinition::Normal {
                         table_root,
                         fixed_key_size,
                         fixed_value_size,
-                        self.mem.clone(),
-                        self.tree.hint(),
-                    )? {
-                        return Ok(false);
+                        ..
+                    } => {
+                        if let Some(header) = table_root
+                            && !RawBtree::new(
+                                Some(header),
+                                fixed_key_size,
+                                fixed_value_size,
+                                mem.clone(),
+                                PageHint::None,
+                            )
+                            .verify_listed(listed, &mut |_| Ok(true))?
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    InternalTableDefinition::Multimap {
+                        table_root,
+                        fixed_key_size,
+                        fixed_value_size,
+                        ..
+                    } => {
+                        if !verify_tree_and_subtree_checksums(
+                            table_root,
+                            fixed_key_size,
+                            fixed_value_size,
+                            mem.clone(),
+                            PageHint::None,
+                            listed,
+                        )? {
+                            return Ok(false);
+                        }
                     }
                 }
             }
-        }
-
-        Ok(true)
+            Ok(true)
+        })
     }
 
     // Counts the tables present, rather than returning the count stored in the tree's header

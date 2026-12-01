@@ -14,6 +14,8 @@
     clippy::unnecessary_wraps,
     clippy::unreadable_literal
 )]
+// Upstream bodies that exist only in debug builds leave `self` unused in a release build
+#![cfg_attr(not(debug_assertions), allow(clippy::unused_self))]
 
 //! # redb
 //!

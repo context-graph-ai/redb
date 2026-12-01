@@ -9,9 +9,10 @@ use crate::transaction_tracker::{
 };
 use crate::tree_store::{
     AllocationPolicy, Btree, BtreeHeader, BtreeMut, DatabaseLayout, HeaderGuard,
-    InternalTableDefinition, MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, Page, PageAllocator, PageHint,
-    PageListMut, PageNumber, PageNumberHashMap, PageResolver, PageTracker, SerializedSavepoint,
-    ShrinkPolicy, TableTree, TableTreeMut, TableType, TransactionalMemory,
+    InternalTableDefinition, LeafAccessor, MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, Page, PageAllocator,
+    PageHint, PageListMut, PageNumber, PageNumberHashMap, PagePath, PageResolver, PageTracker,
+    SerializedSavepoint, ShrinkPolicy, TableTree, TableTreeMut, TableType, TransactionalMemory,
+    hold_retired, retire_commit_pages,
 };
 use crate::types::{Key, Value};
 use crate::{
@@ -41,6 +42,15 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use log::{debug, warn};
 
 const MAX_PAGES_PER_COMPACTION: usize = 1_000_000;
+/// The pages a commit releases at the least, of those freed earlier that no reader holds, with
+/// [`Builder::set_manual_compaction`](crate::Builder::set_manual_compaction) or the free-page
+/// record; a compaction step releases this many before it walks.
+pub const RELEASE_PAGES: usize = 4096;
+// The pages of one entry of a freed-page list
+const RELEASE_BATCH: usize = 400;
+// The system freed-page entry of a commit's list, whose pages a release files with its own
+pub(crate) const CHAIN_PAGINATION: u64 = 1 << 63;
+const MAX_RELEASE_PAGES: usize = 131_072;
 // The pages that a pass of maximum compaction replaces before it commits. Small in unit tests, so
 // that they cover a compaction spread over many passes
 const MAX_PAGES_PER_PACK: usize = if cfg!(test) {
@@ -82,7 +92,7 @@ pub(crate) struct PageList<'a> {
 }
 
 impl<'a> PageList<'a> {
-    fn required_bytes(len: usize) -> usize {
+    pub(crate) fn required_bytes(len: usize) -> usize {
         2 + PageNumber::serialized_size() * len
     }
 
@@ -962,6 +972,32 @@ impl Drop for AllocatorStateLatch {
     }
 }
 
+// Discards the allocator state as the latch does, but only when dropped by a panic unwinding
+struct PanicLatch(Arc<TransactionalMemory>);
+
+impl Drop for PanicLatch {
+    fn drop(&mut self) {
+        if crate::panicking() {
+            self.0.invalidate_allocator_state();
+        }
+    }
+}
+
+/// The pages one step of [`WriteTransaction::compact_pages_choosing`] read, moved and wrote, and whether
+/// it ended its pass
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactionStep {
+    /// Pages the walk read to find what moves
+    /// and each look for room under a block, counted as one
+    pub read: u64,
+    /// Pages moved, each to a place wholly below it
+    pub moved: u64,
+    /// Pages written: the moved pages and the pages above them
+    pub written: u64,
+    /// The pass ended, its place cleared: a whole walk moved nothing, or the pass was finished
+    pub ended: bool,
+}
+
 /// A read/write transaction
 ///
 /// Only a single [`WriteTransaction`] may exist at a time
@@ -991,6 +1027,16 @@ pub struct WriteTransaction {
     // All transaction-local savepoint lifecycle state. See
     // `SavepointTransactionState` for the commit/abort contract.
     savepoint_state: Mutex<SavepointTransactionState>,
+    // The user root, system root and savepoint horizon of a commit whose first stage has run
+    prepared: Option<(Option<BtreeHeader>, Option<BtreeHeader>, u64)>,
+    // The pages earlier commits freed that this transaction released, taken again on abort
+    released: Vec<PageNumber>,
+    // The size limit before the transaction held the file at its length, restored at its end
+    growth_limit: Option<u64>,
+    // With manual compaction, the free pages at the start, for the commit's low mark
+    begun_free: Option<u64>,
+    // The freed-page entries this transaction has written to its list, and their pages
+    flushed: Mutex<(u64, u64)>,
 }
 
 impl WriteTransaction {
@@ -1027,10 +1073,28 @@ impl WriteTransaction {
             // A multi-writer commit records the allocator state, which `set_quick_repair()`
             // keeps on there
             quick_repair: mem.concurrency_mode().is_multi_writer(),
-            post_commit_free: PostCommitFree::Enabled,
+            // The pass frees what readers outside this process may still hold, and commits again
+            // after publication, where a size limit could refuse it
+            post_commit_free: if mem.held_commits.is_some()
+                || mem.incremental_recovery
+                || mem.manual_compaction
+                || *mem.file_size_limit.lock().unwrap() != u64::MAX
+            {
+                PostCommitFree::Disabled
+            } else {
+                PostCommitFree::Enabled
+            },
             restored_transaction: None,
             shrink_policy: ShrinkPolicy::Default,
             savepoint_state: Mutex::new(SavepointTransactionState::default()),
+            prepared: None,
+            released: Vec::new(),
+            growth_limit: None,
+            begun_free: mem
+                .manual_compaction
+                .then(|| mem.count_free_pages())
+                .transpose()?,
+            flushed: Mutex::new((0, 0)),
         })
     }
 
@@ -1077,13 +1141,22 @@ impl WriteTransaction {
     }
 
     pub(crate) fn pending_free_pages(&self) -> Result<bool> {
+        // Where a commit's system pages wait for the next commit, the last commit's do not count
+        let last = if self.mem.held_commits.is_some() || self.mem.incremental_recovery {
+            self.mem.get_last_committed_transaction_id()?.raw_id()
+        } else {
+            u64::MAX
+        };
+        let system = self.read_existing_system_table(SYSTEM_FREED_TABLE, |table| {
+            Ok(table
+                .first()?
+                .is_some_and(|(key, _)| key.value().transaction_id < last))
+        })?;
         let system_tables = self.system_tables.lock().unwrap();
         Ok(system_tables
             .get_system_table_root(DATA_FREED_TABLE)?
             .is_some()
-            || system_tables
-                .get_system_table_root(SYSTEM_FREED_TABLE)?
-                .is_some())
+            || system == Some(true))
     }
 
     /// Creates a snapshot of the current database state, which can be used to rollback the database.
@@ -1455,7 +1528,8 @@ impl WriteTransaction {
         }
         // A non-durable commit exists only in this process's memory
         if matches!(durability, Durability::None)
-            && self.mem.concurrency_mode().is_multi_process_writable()
+            && (self.mem.concurrency_mode().is_multi_process_writable()
+                || self.mem.incremental_recovery)
         {
             return Err(SetDurabilityError::NonDurableCommitUnsupported);
         }
@@ -1753,6 +1827,15 @@ impl WriteTransaction {
             self.abort_inner()?;
             return Err(CommitError::TransactionPoisoned);
         }
+        // Without the pass after a commit, whose pages a commit takes over, everything a commit
+        // can be refused for runs first: a refusal there aborts on drop, as any transaction does
+        let pass = self.post_commit_free == PostCommitFree::Enabled;
+        if self.durability == InternalDurability::Immediate && !self.quick_repair && !pass {
+            // A panic past the pages released leaves no allocator state to trust
+            let _latch = PanicLatch(self.mem.clone());
+            self.prepare_commit(header_lock)?;
+        }
+        self.completed = true;
         self.commit_inner(header_lock)
     }
 
@@ -1771,60 +1854,35 @@ impl WriteTransaction {
         &mut self,
         header_lock: Option<&HeaderGuard<'_>>,
     ) -> Result<(), CommitError> {
-        // Quick-repair requires 2-phase commit
-        if self.quick_repair {
-            self.two_phase_commit = true;
-        }
-        // Multi-process modes with a writer require 2-phase commit: a 1-phase commit publishes the
-        // secondary slot before flushing the pages it names, which a reader in another process
-        // would then follow
-        if self.mem.concurrency_mode().is_multi_process_writable() {
-            self.two_phase_commit = true;
-        }
-
-        // The rolled-back commits' pages are queued for freeing by restore_savepoint(), so their
-        // deferred records must not also be written out by a durable commit.
-        if let Some(transaction_id) = self.restored_transaction {
-            self.mem.drop_unpersisted_data_freed_after(transaction_id);
-        }
-
-        let (user_root, allocated_pages, data_freed) =
-            self.tables.lock().unwrap().table_tree.flush_and_close()?;
-
-        // From here a durable commit is irreversible: it either completes or leaves the allocator
-        // state invalidated, so nothing rolls back what it claims. That is what lets it take over
-        // the epilogue's pages, which no durable root names and it is about to supersede.
         if self.durability == InternalDurability::Immediate {
-            let pages = self.mem.take_post_commit_allocations();
-            self.page_allocator().adopt_unpersisted(pages);
+            self.prepare_commit(header_lock)?;
         }
-
-        // A non-durable commit keeps its freed-page records in memory rather than writing them to
-        // DATA_FREED_TABLE, which would mutate the system tree on every commit. durable_commit()
-        // writes the accumulated records out.
-        let stored_data_freed_pages = match self.durability {
-            InternalDurability::None => {
-                let stored_pages = !data_freed.is_empty();
-                self.mem
-                    .record_unpersisted_data_freed(self.transaction_id, data_freed);
-                stored_pages
-            }
-            InternalDurability::Immediate => self.store_data_freed_pages(data_freed)?,
-        };
-
         #[cfg(feature = "logging")]
         debug!(
             "Committing transaction id={:?} with durability={:?} two_phase={} quick_repair={}",
             self.transaction_id, self.durability, self.two_phase_commit, self.quick_repair
         );
-        let allocated_pages: Vec<PageNumber> = allocated_pages.into_iter().collect();
         match self.durability {
             InternalDurability::None => {
+                // The rolled-back commits' pages are queued for freeing by restore_savepoint(), so
+                // their deferred records must not also be written out by a durable commit.
+                if let Some(transaction_id) = self.restored_transaction {
+                    self.mem.drop_unpersisted_data_freed_after(transaction_id);
+                }
+                let (user_root, allocated_pages, data_freed) =
+                    self.tables.lock().unwrap().table_tree.flush_and_close()?;
+                // A non-durable commit keeps its freed-page records in memory rather than writing
+                // them to DATA_FREED_TABLE, which would mutate the system tree on every commit.
+                // durable_commit() writes the accumulated records out.
+                let stored_data_freed_pages = !data_freed.is_empty();
+                self.mem
+                    .record_unpersisted_data_freed(self.transaction_id, data_freed);
+                let allocated_pages = allocated_pages.into_iter().collect();
                 self.non_durable_commit(user_root, allocated_pages, stored_data_freed_pages)?;
                 self.apply_savepoint_state_on_commit();
             }
             InternalDurability::Immediate => {
-                self.durable_commit(user_root, allocated_pages, header_lock)?;
+                self.durable_commit(header_lock)?;
             }
         }
 
@@ -1878,11 +1936,20 @@ impl WriteTransaction {
     ) -> Result {
         let mut system_tables = self.system_tables.lock().unwrap();
         let mut freed_table = system_tables.open_system_table(DATA_FREED_TABLE)?;
-        let mut pagination_counter = 0;
+        // This transaction's list goes on after the entries written before the commit
+        let mut flushed = self.flushed.lock().unwrap();
+        let own = transaction_id == self.transaction_id;
+        let mut pagination_counter = if own { flushed.0 } else { 0 };
+        if own {
+            flushed.1 += freed_pages
+                .iter()
+                .map(|p| 1u64 << p.page_order)
+                .sum::<u64>();
+        }
         #[cfg(debug_assertions)]
         let page_allocator = self.page_allocator();
         while !freed_pages.is_empty() {
-            let chunk_size = 400;
+            let chunk_size = RELEASE_BATCH;
             let buffer_size = PageList::required_bytes(chunk_size);
             let key = TransactionIdWithPagination {
                 transaction_id: transaction_id.raw_id(),
@@ -1907,6 +1974,9 @@ impl WriteTransaction {
             }
 
             pagination_counter += 1;
+        }
+        if own {
+            flushed.0 = pagination_counter;
         }
 
         Ok(())
@@ -1939,7 +2009,7 @@ impl WriteTransaction {
             }
         }
 
-        let unpersisted = self.mem.take_unpersisted_allocations();
+        let unpersisted = self.mem.unpersisted_allocations();
         let mut system_tables = self.system_tables.lock().unwrap();
         let mut allocated_table = system_tables.open_system_table(DATA_ALLOCATED_TABLE)?;
         for (txn_id, pages) in unpersisted {
@@ -2042,37 +2112,61 @@ impl WriteTransaction {
         self.mem.check_io_errors()?;
         self.page_allocator().rollback_all();
         self.mem.rollback_growth(self.initial_layout)?;
+        // The records of the pages released are rolled back, so the pages are theirs again
+        for page in mem::take(&mut self.released) {
+            self.mem.mark_page_allocated(page)?;
+        }
         #[cfg(feature = "logging")]
         debug!("Finished abort of transaction id={:?}", self.transaction_id);
         Ok(())
     }
 
-    pub(crate) fn durable_commit(
-        &mut self,
-        user_root: Option<BtreeHeader>,
-        allocated_pages: Vec<PageNumber>,
-        header_lock: Option<&HeaderGuard<'_>>,
-    ) -> Result {
-        // Write out the freed-page records that earlier non-durable commits kept in memory, so
-        // that they survive from here on like any other durable record.
-        for (transaction_id, pages) in self.mem.take_unpersisted_data_freed() {
-            self.store_data_freed_pages_for(transaction_id, pages)?;
+    // The first stage of a durable commit: all that can refuse it for room, up to the pages its
+    // header names, whose roots `durable_commit()` then publishes
+    fn prepare_commit(&mut self, header_lock: Option<&HeaderGuard<'_>>) -> Result {
+        if self.prepared.is_some() {
+            return Ok(());
+        }
+        // Quick-repair requires 2-phase commit
+        if self.quick_repair {
+            self.two_phase_commit = true;
+        }
+        // Multi-process modes with a writer require 2-phase commit: a 1-phase commit publishes the
+        // secondary slot before flushing the pages it names, which a reader in another process
+        // would then follow
+        if self.mem.concurrency_mode().is_multi_process_writable() {
+            self.two_phase_commit = true;
         }
 
-        let free_until_transaction = {
-            let hold = self.mem.header_hold(header_lock)?;
-            self.mem.oldest_active_transaction(
-                self.transaction_tracker
-                    .oldest_local_referenced_transaction(),
-                &hold,
-            )?
+        // Without the pass after a commit, freed pages are released before the tables are written,
+        // which can reuse them, the lowest under the free-page record or a maximum shrink
+        let staged = self.post_commit_free == PostCommitFree::Disabled;
+        let allocator = self.page_allocator();
+        if staged {
+            if self.mem.incremental_recovery || matches!(self.shrink_policy, ShrinkPolicy::Maximum)
+            {
+                allocator.set_lowest();
+            }
+            self.release_for_commit(header_lock)?;
         }
-        .map_or(self.transaction_id, |x| x.next());
-        self.process_freed_pages(free_until_transaction)?;
+        let (user_root, allocated_pages, data_freed) =
+            self.tables.lock().unwrap().table_tree.flush_and_close()?;
+        // With the pass, a durable commit is irreversible from here: it either completes or leaves
+        // the allocator state invalidated, so nothing rolls back what it claims. That is what lets
+        // it take over the epilogue's pages, which no durable root names and it is about to
+        // supersede
+        if !staged {
+            allocator.adopt_unpersisted(self.mem.take_post_commit_allocations());
+        }
+        self.store_data_freed_pages(data_freed)?;
+        if !staged {
+            self.release_for_commit(header_lock)?;
+        }
         // Flush allocated pages (including previously unpersisted allocations that are now
         // becoming durable) AFTER process_freed_pages, so that any pages reclaimed here have
         // already been dropped from the in-memory `unpersisted_allocations` map.
-        let savepoint_horizon = self.flush_data_allocated_pages(allocated_pages)?;
+        let savepoint_horizon =
+            self.flush_data_allocated_pages(allocated_pages.into_iter().collect())?;
 
         let mut system_tables = self.system_tables.lock().unwrap();
         let system_freed_pages = system_tables.system_freed_pages();
@@ -2081,10 +2175,11 @@ impl WriteTransaction {
             system_tree
                 .delete_table(ALLOCATOR_STATE_TABLE_NAME, TableType::Normal)
                 .map_err(|e| e.into_storage_error_or_corrupted("Unexpected TableError"))?;
+            let chain = self.mem.superseded_commit_pages()?;
 
-            // No snapshot of an allocator state that needs repair: the next open must rebuild
-            // it instead of trusting the snapshot
-            if self.quick_repair && !self.mem.needs_repair() {
+            // No snapshot of an allocator state that needs repair, or counts taken pages the sweep
+            // has yet to find free: the next open must rebuild it instead of trusting the snapshot
+            if self.quick_repair && !self.mem.needs_repair() && !self.mem.sweeping() {
                 system_tree.create_table_and_flush_table_root(
                     ALLOCATOR_STATE_TABLE_NAME,
                     |system_tree_ref, tree: &mut AllocatorStateTreeMut| {
@@ -2101,6 +2196,7 @@ impl WriteTransaction {
                                 self.transaction_id,
                                 system_freed_pages.clone(),
                                 None,
+                                &chain,
                             )?;
 
                             if self.mem.try_save_allocator_state(tree, num_regions)? {
@@ -2119,11 +2215,59 @@ impl WriteTransaction {
                         }
                     },
                 )?;
+            } else if self.mem.held_commits.is_some() || self.mem.incremental_recovery {
+                // A reader outside this process may check the commit this one supersedes, and a
+                // sweep or a fall back after a kill read it, so its system pages wait for a later
+                // commit, behind the held commits, like any other
+                self.store_system_freed_pages(
+                    system_tree,
+                    self.transaction_id,
+                    system_freed_pages.clone(),
+                    None,
+                    &chain,
+                )?;
             }
 
             system_tree.finalize_dirty_checksums()?
         };
 
+        if self.mem.incremental_recovery && !self.two_phase_commit {
+            allocator.write_commit_pages(self.transaction_id, [user_root, system_root])?;
+        }
+        self.prepared = Some((user_root, system_root, savepoint_horizon));
+        Ok(())
+    }
+
+    // Writes out the freed-page records earlier non-durable commits kept in memory, but those of
+    // commits a savepoint restore rolled back, whose pages it frees; then releases what is due
+    fn release_for_commit(&mut self, header_lock: Option<&HeaderGuard<'_>>) -> Result {
+        let restored = self.restored_transaction;
+        for (transaction_id, pages) in self.mem.unpersisted_data_freed() {
+            if restored.is_none_or(|restored| transaction_id <= restored) {
+                self.store_data_freed_pages_for(transaction_id, pages)?;
+            }
+        }
+        let free_until_transaction = self.free_until(header_lock)?;
+        // Bounded, a commit releases about the pages it takes, or the least where the file is
+        // held at its length
+        let allowance = if self.mem.manual_compaction || self.mem.incremental_recovery {
+            let most = if self.growth_limit.is_some() {
+                RELEASE_PAGES
+            } else {
+                MAX_RELEASE_PAGES
+            };
+            let taken = self.page_allocator().count_uncommitted_pages().0;
+            taken.clamp(RELEASE_PAGES, most)
+        } else {
+            usize::MAX
+        };
+        let allowance = allowance.saturating_sub(self.released.len());
+        self.process_freed_pages(free_until_transaction, allowance)
+    }
+
+    // The second stage of a durable commit, which publishes it
+    pub(crate) fn durable_commit(&mut self, header_lock: Option<&HeaderGuard<'_>>) -> Result {
+        let (user_root, system_root, savepoint_horizon) = self.prepared.unwrap();
         let page_allocator = self.page_allocator();
         self.mem.commit(
             user_root,
@@ -2142,7 +2286,8 @@ impl WriteTransaction {
 
         // Immediately free the pages that were freed from the system-tree. These are only
         // accessed by write transactions, so it's safe to free them as soon as the commit is done.
-        for page in system_freed_pages.lock().unwrap().drain(..) {
+        let system_tables = self.system_tables.lock().unwrap();
+        for page in system_tables.system_freed_pages().lock().unwrap().drain(..) {
             page_allocator.free(page, &PageTracker::ignore());
         }
 
@@ -2195,7 +2340,7 @@ impl WriteTransaction {
             let extracted_data_transactions = Self::extract_freed_pages(
                 &mut system_tables,
                 DATA_FREED_TABLE,
-                free_until,
+                (free_until, &mut { usize::MAX }),
                 |page| {
                     freed_any = true;
                     // See process_freed_pages(): free_until excludes pages that are still needed
@@ -2214,6 +2359,7 @@ impl WriteTransaction {
                 epilogue_transaction,
                 system_freed_pages,
                 None,
+                &[],
             )?;
             (
                 system_tree.finalize_dirty_checksums()?,
@@ -2282,6 +2428,7 @@ impl WriteTransaction {
                 self.transaction_id,
                 system_freed_pages,
                 Some(&mut post_commit_frees),
+                &[],
             )?;
 
             let system_root = system_tables
@@ -2391,14 +2538,40 @@ impl WriteTransaction {
         Ok(progress)
     }
 
+    // The oldest commit a reader may still read, this process's own or a held one, which is
+    // asked before any lock is taken
+    fn oldest_reader(
+        &self,
+        header_lock: Option<&HeaderGuard<'_>>,
+    ) -> Result<Option<TransactionId>> {
+        let held = self.mem.held_commits.as_ref();
+        let held = held.and_then(|held| held().map(TransactionId::new));
+        let hold = self.mem.header_hold(header_lock)?;
+        let local = self
+            .transaction_tracker
+            .oldest_local_referenced_transaction();
+        self.mem
+            .oldest_active_transaction(local.into_iter().chain(held).min(), &hold)
+    }
+
+    // The freed-page records before this commit's id hold pages no reader reads
+    fn free_until(&self, header_lock: Option<&HeaderGuard<'_>>) -> Result<TransactionId> {
+        let oldest = self.oldest_reader(header_lock)?;
+        Ok(oldest.map_or(self.transaction_id, |x| x.next()))
+    }
     // NOTE: must be called before store_system_freed_pages() during commit, since this can create
     // more pages freed by the current transaction
-    fn process_freed_pages(&mut self, free_until: TransactionId) -> Result {
+    fn process_freed_pages(&mut self, free_until: TransactionId, mut allowance: usize) -> Result {
         // We assume below that PageNumber is length 8
         assert_eq!(PageNumber::serialized_size(), 8);
+        // A sweep reads the pages these hold back
+        if self.mem.recovery_state()?.0.is_some() {
+            return Ok(());
+        }
 
         let page_allocator = self.page_allocator();
         let mut free_page = |page| {
+            self.released.push(page);
             // These pages cannot be unpersisted: free_until is bounded by
             // oldest_local_referenced_transaction, which pins back to the durable_ancestor of every
             // pending non-durable commit (see register_non_durable_commit). As a result, no entry
@@ -2412,13 +2585,13 @@ impl WriteTransaction {
             let mut extracted_transactions = Self::extract_freed_pages(
                 &mut system_tables,
                 DATA_FREED_TABLE,
-                free_until,
+                (free_until, &mut allowance),
                 &mut free_page,
             )?;
             extracted_transactions.extend(Self::extract_freed_pages(
                 &mut system_tables,
                 SYSTEM_FREED_TABLE,
-                free_until,
+                (free_until, &mut allowance),
                 &mut free_page,
             )?);
             extracted_transactions
@@ -2432,29 +2605,40 @@ impl WriteTransaction {
     fn extract_freed_pages(
         system_tables: &mut SystemNamespace,
         definition: SystemTableDefinition<TransactionIdWithPagination, PageList>,
-        free_until: TransactionId,
+        (free_until, allowance): (TransactionId, &mut usize),
         mut process_page: impl FnMut(PageNumber),
     ) -> Result<Vec<TransactionId>> {
         if system_tables.get_system_table_root(definition)?.is_none() {
             return Ok(vec![]);
         }
 
+        let later = system_tables.system_freed_pages();
         let mut freed = system_tables.open_system_table(definition)?;
         let key = TransactionIdWithPagination {
             transaction_id: free_until.raw_id(),
             pagination_id: 0,
         };
         let mut extracted_transactions = vec![];
-        for entry in freed.extract_from_if(..key, |_, _| true)? {
+        let mut entries = freed.extract_from_if(..key, |_, _| true)?;
+        // Stopped before an entry could pass the allowance, the last transaction may have more
+        while *allowance >= RELEASE_BATCH {
+            let Some(entry) = entries.next() else {
+                return Ok(extracted_transactions);
+            };
             let (key, page_list) = entry?;
             let transaction_id = TransactionId::new(key.value().transaction_id);
             if extracted_transactions.last().copied() != Some(transaction_id) {
                 extracted_transactions.push(transaction_id);
             }
+            if hold_retired(key.value(), &page_list.value(), allowance, &later)? {
+                continue;
+            }
             for page in page_list.value().pages()? {
+                *allowance = allowance.saturating_sub(1);
                 process_page(page);
             }
         }
+        extracted_transactions.pop();
 
         Ok(extracted_transactions)
     }
@@ -2569,18 +2753,20 @@ impl WriteTransaction {
         transaction_id: TransactionId,
         system_freed_pages: Arc<Mutex<Vec<PageNumber>>>,
         mut unpersisted_pages: Option<&mut Vec<PageNumber>>,
+        retired: &[PageNumber],
     ) -> Result<bool> {
         assert_eq!(PageNumber::serialized_size(), 8); // We assume below that PageNumber is length 8
-        if system_freed_pages.lock().unwrap().is_empty() {
+        if system_freed_pages.lock().unwrap().is_empty() && retired.is_empty() {
             return Ok(false);
         }
-        let mut stored_pages = false;
+        let (mut stored_pages, mut freed) = (false, 0);
 
         system_tree.open_table_and_flush_table_root(
             SYSTEM_FREED_TABLE.name(),
             |system_freed_tree: &mut SystemFreedTree| {
                 let mut pagination_id =
                     Self::next_system_freed_pagination_id(system_freed_tree, transaction_id)?;
+                retire_commit_pages(system_freed_tree, transaction_id, retired)?;
                 while !system_freed_pages.lock().unwrap().is_empty() {
                     let chunk_size = 200;
                     let buffer_size = PageList::required_bytes(chunk_size);
@@ -2594,6 +2780,7 @@ impl WriteTransaction {
                     let len = freed_pages.len();
                     access_guard.as_mut().clear();
                     for page in freed_pages.drain(len - min(len, chunk_size)..) {
+                        freed += 1u64 << page.page_order;
                         if let Some(ref mut unpersisted_pages) = unpersisted_pages
                             && self.mem.unpersisted(page)
                         {
@@ -2610,6 +2797,10 @@ impl WriteTransaction {
                 Ok(())
             },
         )?;
+        // A commit's freed count holds the system tree's pages it stores, as the data pages
+        if transaction_id == self.transaction_id {
+            self.flushed.lock().unwrap().1 += freed;
+        }
 
         Ok(stored_pages)
     }
@@ -2713,6 +2904,13 @@ impl WriteTransaction {
 
 impl Drop for WriteTransaction {
     fn drop(&mut self) {
+        if let Some(limit) = self.growth_limit {
+            *self
+                .mem
+                .file_size_limit
+                .lock()
+                .unwrap_or_else(crate::sync::PoisonError::into_inner) = limit;
+        }
         if self.completed {
             // Nothing to roll back
         } else if crate::panicking() {
