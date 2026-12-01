@@ -31,5 +31,6 @@ pub(crate) use page_manager::{
 pub use savepoint::Savepoint;
 pub(crate) use savepoint::SerializedSavepoint;
 
-pub(super) use base::{PageImpl, PageMut};
+pub(crate) use base::PageImpl;
+pub(super) use base::PageMut;
 pub(super) use xxh3::hash128_with_seed;

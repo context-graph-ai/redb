@@ -2,9 +2,12 @@ use crate::db::TransactionGuard;
 use crate::sync::Mutex;
 use crate::tree_store::btree_base::{
     AccessGuardMut, BRANCH, BranchAccessor, BranchMutator, BtreeHeader, Checksum, DEFERRED, LEAF,
-    LeafAccessor, LeafPageMut, MAX_BTREE_DEPTH, PageType, branch_checksum, leaf_checksum,
+    LeafAccessor, LeafPageMut, MAX_BTREE_DEPTH, PageType, SHARING_LEAF, branch_checksum,
+    leaf_checksum,
 };
-use crate::tree_store::btree_cursor::{BtreeCursor, BtreeCursorMut, CursorMut, Position};
+use crate::tree_store::btree_cursor::{
+    BtreeCursor, BtreeCursorMut, CursorMut, LentRange, Position,
+};
 use crate::tree_store::btree_iters::{bounds_are_empty, encode_bounds};
 use crate::tree_store::btree_mutator::MutateHelper;
 use crate::tree_store::page_store::{Page, PageImpl, PageMut};
@@ -199,7 +202,7 @@ impl UntypedBtreeMut {
         let mut page = self.page_allocator.get_page_mut(page_number)?;
 
         match page.memory()[0] {
-            LEAF => leaf_checksum(&page, self.key_width, self.value_width),
+            LEAF | SHARING_LEAF => leaf_checksum(&page, self.key_width, self.value_width),
             BRANCH => {
                 let accessor = BranchAccessor::new(&page, self.key_width);
                 let mut new_children = vec![];
@@ -239,7 +242,7 @@ impl UntypedBtreeMut {
 
             let page = self.page_allocator.get_page_mut(page_number)?;
             match page.memory()[0] {
-                LEAF => {
+                LEAF | SHARING_LEAF => {
                     visitor(LeafPageMut::new(page, self.key_width, self.value_width))?;
                 }
                 BRANCH => {
@@ -261,7 +264,7 @@ impl UntypedBtreeMut {
         let page = self.page_allocator.get_page_mut(page_number)?;
 
         match page.memory()[0] {
-            LEAF => {
+            LEAF | SHARING_LEAF => {
                 visitor(LeafPageMut::new(page, self.key_width, self.value_width))?;
             }
             BRANCH => {
@@ -315,7 +318,7 @@ impl UntypedBtreeMut {
 
         let node_mem = old_page.memory();
         match node_mem[0] {
-            LEAF => {
+            LEAF | SHARING_LEAF => {
                 // No-op
             }
             BRANCH => {
@@ -641,7 +644,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
     ) -> Result<Option<AccessGuardMut<'txn, V>>> {
         let node_mem = page.memory();
         match node_mem[0] {
-            LEAF => {
+            LEAF | SHARING_LEAF => {
                 let accessor = LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
                 if let Some(entry_index) = accessor.find_key::<K>(query) {
                     let (start, end) = accessor.value_range(entry_index).unwrap();
@@ -988,7 +991,7 @@ impl RawBtree {
         let page = self.mem.get_page(page_number, self.hint)?;
         let node_mem = page.memory();
         let result = Ok(match node_mem[0] {
-            LEAF => {
+            LEAF | SHARING_LEAF => {
                 if let Ok(computed) =
                     leaf_checksum(&page, self.fixed_key_size, self.fixed_value_size)
                 {
@@ -1180,7 +1183,7 @@ impl<K: Key, V: Value> Btree<K, V> {
         }
         let node_mem = page.memory();
         match node_mem[0] {
-            LEAF => {
+            LEAF | SHARING_LEAF => {
                 let accessor = LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
                 let (key_range, value_range) = accessor.entry_ranges(0).unwrap();
                 let key_guard = AccessGuard::with_page(page.clone(), key_range);
@@ -1218,11 +1221,12 @@ impl<K: Key, V: Value> Btree<K, V> {
         }
         let node_mem = page.memory();
         match node_mem[0] {
-            LEAF => {
+            LEAF | SHARING_LEAF => {
                 let accessor = LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
-                let (key_range, value_range) =
-                    accessor.entry_ranges(accessor.num_pairs() - 1).unwrap();
-                let key_guard = AccessGuard::with_page(page.clone(), key_range);
+                let last = accessor.num_pairs() - 1;
+                let (_, value_range) = accessor.entry_ranges(last).unwrap();
+                let key_guard =
+                    accessor.key_guard(last, |range| AccessGuard::with_page(page.clone(), range));
                 let value_guard = AccessGuard::with_page(page, value_range);
                 Ok(Some((key_guard, value_guard)))
             }
@@ -1256,6 +1260,16 @@ impl<K: Key, V: Value> Btree<K, V> {
         )
     }
 
+    // A walk forward over the keys between `bounds`, placed at both ends now
+    pub(crate) fn lent_range<'a>(
+        &self,
+        bounds: (Bound<&[u8]>, Bound<&[u8]>),
+    ) -> Result<LentRange<'a, K, V>> {
+        let root = self.root.zip(self.cached_root.as_ref());
+        let guard = self.transaction_guard.clone();
+        LentRange::new(root, bounds, self.mem.clone(), self.hint, guard)
+    }
+
     pub(crate) fn len(&self) -> Result<u64> {
         Ok(self.root.map_or(0, |x| x.length))
     }
@@ -1280,7 +1294,7 @@ impl<K: Key, V: Value> Btree<K, V> {
                 for page in pages.drain(..) {
                     let node_mem = page.memory();
                     match node_mem[0] {
-                        LEAF => {
+                        LEAF | SHARING_LEAF => {
                             eprint!("Leaf[ (page={:?})", page.get_page_number());
                             LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width())
                                 .print_node::<K, V>(include_values);
@@ -1346,7 +1360,7 @@ fn stats_helper(
     let page = mem.get_page(page_number, hint)?;
     let node_mem = page.memory();
     match node_mem[0] {
-        LEAF => {
+        LEAF | SHARING_LEAF => {
             let accessor = LeafAccessor::new(page.memory(), fixed_key_size, fixed_value_size);
             let leaf_bytes = accessor.length_of_pairs(0, accessor.num_pairs());
             let overhead_bytes = accessor.total_length() - leaf_bytes;

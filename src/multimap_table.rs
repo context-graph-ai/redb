@@ -8,7 +8,7 @@ use crate::tree_store::{
     AllPageNumbersBtreeIter, BRANCH, Btree, BtreeCursorRange, BtreeHeader, BtreeMut,
     DynamicCollection, DynamicCollectionType, LEAF, LeafAccessor, MAX_PAIR_LENGTH,
     MAX_VALUE_LENGTH, Page, PageAllocator, PageHint, PageNumber, PageResolver, PageTracker,
-    RawBtree, RawLeafBuilder, ScopedBorrow, multimap_btree_stats,
+    RawBtree, RawLeafBuilder, SHARING_LEAF, ScopedBorrow, multimap_btree_stats,
 };
 use crate::types::{Key, Value};
 use crate::{AccessGuard, MultimapTableHandle, Result, StorageError, WriteTransaction};
@@ -262,8 +262,7 @@ impl<'a, V: Key + 'static> Iterator for MultimapValue<'a, V> {
                     if copy_values {
                         AccessGuard::with_owned_value(e.key_data())
                     } else {
-                        let (page, key_range, _) = e.into_raw();
-                        AccessGuard::with_page(page, key_range)
+                        e.into_raw().0
                     }
                 }
                 Err(err) => {
@@ -286,8 +285,7 @@ impl<V: Key + 'static> DoubleEndedIterator for MultimapValue<'_, V> {
                     if copy_values {
                         AccessGuard::with_owned_value(e.key_data())
                     } else {
-                        let (page, key_range, _) = e.into_raw();
-                        AccessGuard::with_page(page, key_range)
+                        e.into_raw().0
                     }
                 }
                 Err(err) => {
@@ -385,7 +383,7 @@ impl<'a, K: Key + 'static, V: Key + 'static> Iterator for MultimapRange<'a, K, V
         match self.inner.next()? {
             Ok(entry) => {
                 let key = AccessGuard::with_owned_value(entry.key_data());
-                let (page, _, value_range) = entry.into_raw();
+                let (_, page, value_range) = entry.into_raw();
                 let collection = AccessGuard::with_page(page, value_range);
                 Some(
                     MultimapValue::from_collection(
@@ -406,7 +404,7 @@ impl<K: Key + 'static, V: Key + 'static> DoubleEndedIterator for MultimapRange<'
         match self.inner.next_back()? {
             Ok(entry) => {
                 let key = AccessGuard::with_owned_value(entry.key_data());
-                let (page, _, value_range) = entry.into_raw();
+                let (_, page, value_range) = entry.into_raw();
                 let collection = AccessGuard::with_page(page, value_range);
                 Some(
                     MultimapValue::from_collection(
@@ -855,7 +853,7 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
                 {
                     let page = self.page_allocator.get_page(new_root, PageHint::None)?;
                     match page.memory()[0] {
-                        LEAF => {
+                        LEAF | SHARING_LEAF => {
                             let accessor = LeafAccessor::new(
                                 page.memory(),
                                 V::fixed_width(),

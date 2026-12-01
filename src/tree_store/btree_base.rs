@@ -32,7 +32,7 @@ impl PageType {
     pub(crate) fn from_page(page: &impl Page) -> Result<Self> {
         let page_type = page.memory()[0];
         match page_type {
-            LEAF => Ok(Self::Leaf),
+            LEAF | SHARING_LEAF => Ok(Self::Leaf),
             BRANCH => Ok(Self::Branch),
             _ => Err(StorageError::unreachable(&format!(
                 "Invalid page type byte {page_type} for page {:?}",
@@ -425,7 +425,8 @@ impl<'a, V: Value + 'static> AccessGuardMut<'a, V> {
         }
         let key_len = {
             let accessor = LeafAccessor::new(self.page.memory(), self.key_width, V::fixed_width());
-            accessor.entry(self.entry_index).unwrap().key().len()
+            let [shared, rest] = accessor.entry(self.entry_index).unwrap().key_parts();
+            shared.len() + rest.len()
         };
         if value_len + key_len > MAX_PAIR_LENGTH {
             return Err(StorageError::ValueTooLarge(value_len + key_len));
@@ -449,14 +450,15 @@ impl<'a, V: Value + 'static> AccessGuardMut<'a, V> {
                 accessor.num_pairs(),
                 self.key_width,
                 V::fixed_width(),
-            );
+            )
+            .sharing(!accessor.prefix().is_empty());
 
             for i in 0..accessor.num_pairs() {
                 let entry = accessor.entry(i).unwrap();
                 if i == self.entry_index {
-                    builder.push(entry.key(), value_bytes.as_ref());
+                    builder.push_parts(entry.key_parts(), value_bytes.as_ref());
                 } else {
-                    builder.push(entry.key(), entry.value());
+                    builder.push_parts(entry.key_parts(), entry.value());
                 }
             }
 
@@ -530,19 +532,35 @@ impl<V: Value + 'static> Drop for AccessGuardMutInPlace<'_, V> {
 
 // Provides a simple zero-copy way to access entries
 pub struct EntryAccessor<'a> {
+    prefix: &'a [u8],
     key: &'a [u8],
     value: &'a [u8],
 }
 
 impl<'a> EntryAccessor<'a> {
-    fn new(key: &'a [u8], value: &'a [u8]) -> Self {
-        EntryAccessor { key, value }
+    fn new(prefix: &'a [u8], key: &'a [u8], value: &'a [u8]) -> Self {
+        EntryAccessor { prefix, key, value }
     }
 }
 
 impl<'a: 'b, 'b> EntryAccessor<'a> {
+    // The key, of a page that keeps no part of it once
     pub(crate) fn key(&'b self) -> &'a [u8] {
+        assert!(self.prefix.is_empty());
         self.key
+    }
+
+    // The whole key: what its page keeps once (nothing for the first pair), then the rest
+    pub(crate) fn key_parts(&'b self) -> Parts<'a> {
+        [self.prefix, self.key]
+    }
+
+    pub(crate) fn whole_key(&'b self) -> Cow<'a, [u8]> {
+        if self.prefix.is_empty() {
+            Cow::Borrowed(self.key)
+        } else {
+            Cow::Owned(self.key_parts().concat())
+        }
     }
 
     pub(crate) fn value(&'b self) -> &'a [u8] {
@@ -556,6 +574,7 @@ pub(crate) struct LeafAccessor<'a> {
     fixed_key_size: Option<usize>,
     fixed_value_size: Option<usize>,
     num_pairs: usize,
+    shared: usize,
 }
 
 impl<'a> LeafAccessor<'a> {
@@ -564,13 +583,14 @@ impl<'a> LeafAccessor<'a> {
         fixed_key_size: Option<usize>,
         fixed_value_size: Option<usize>,
     ) -> Self {
-        debug_assert_eq!(page[0], LEAF);
+        debug_assert!(matches!(page[0], LEAF | SHARING_LEAF));
         let num_pairs = u16::from_le_bytes(page[2..4].try_into().unwrap()) as usize;
         LeafAccessor {
             page,
             fixed_key_size,
             fixed_value_size,
             num_pairs,
+            shared: usize::from(page[0] == SHARING_LEAF) * usize::from(page[1]),
         }
     }
 
@@ -578,7 +598,7 @@ impl<'a> LeafAccessor<'a> {
     pub(super) fn print_node<K: Key, V: Value>(&self, include_value: bool) {
         let mut i = 0;
         while let Some(entry) = self.entry(i) {
-            eprint!(" key_{i}={:?}", K::from_bytes(entry.key()));
+            eprint!(" key_{i}={:?}", K::from_bytes(&entry.whole_key()));
             if include_value {
                 eprint!(" value_{i}={:?}", V::from_bytes(entry.value()));
             }
@@ -587,6 +607,14 @@ impl<'a> LeafAccessor<'a> {
     }
 
     pub(crate) fn position<K: Key>(&self, query: &[u8]) -> (usize, bool) {
+        // A query not beginning with what the page keeps once is below or above every key
+        let prefix = self.prefix();
+        match query[..query.len().min(prefix.len())].cmp(prefix) {
+            Ordering::Less => return (0, false),
+            Ordering::Greater => return (self.num_pairs(), false),
+            Ordering::Equal => {}
+        }
+        let query = &query[prefix.len()..];
         // inclusive
         let mut min_entry = 0;
         // inclusive. Start past end, since it might be positioned beyond the end of the leaf
@@ -594,6 +622,7 @@ impl<'a> LeafAccessor<'a> {
         while min_entry < max_entry {
             let mid = min_entry.midpoint(max_entry);
             let key = self.key_unchecked(mid);
+            let key = if mid == 0 { &key[prefix.len()..] } else { key };
             match K::compare(query, key) {
                 Ordering::Less => {
                     max_entry = mid;
@@ -731,10 +760,41 @@ impl<'a> LeafAccessor<'a> {
         &self.page[self.key_start(n).unwrap()..self.key_end(n).unwrap()]
     }
 
+    // A leaf keeps once the bytes all its keys begin with, as many as its second byte says: its
+    // first key is whole, later keys are kept without them
+    pub(crate) fn prefix(&self) -> &'a [u8] {
+        let start = self.key_section_start();
+        &self.page[start..(start + self.shared)]
+    }
+
     pub(crate) fn entry(&self, n: usize) -> Option<EntryAccessor<'a>> {
         let key = &self.page[self.key_start(n)?..self.key_end(n)?];
         let value = &self.page[self.value_start(n)?..self.value_end(n)?];
-        Some(EntryAccessor::new(key, value))
+        let prefix = if n == 0 { &[] } else { self.prefix() };
+        Some(EntryAccessor::new(prefix, key, value))
+    }
+
+    pub(crate) fn prefix_of(&self, n: usize) -> Range<usize> {
+        let start = self.key_section_start();
+        start..(start + usize::from(n > 0) * self.shared)
+    }
+
+    // The whole key of pair `n`, owned, when the page keeps part of it once
+    pub(crate) fn owned_key(&self, n: usize) -> Option<Vec<u8>> {
+        (n > 0 && self.shared > 0).then(|| self.entry(n).unwrap().key_parts().concat())
+    }
+
+    // A guard over pair `n`'s whole key: `page` of its range, or owned bytes when the page keeps
+    // part of it once
+    pub(crate) fn key_guard<'g, K: Key>(
+        &self,
+        n: usize,
+        page: impl FnOnce(Range<usize>) -> AccessGuard<'g, K>,
+    ) -> AccessGuard<'g, K> {
+        match self.owned_key(n) {
+            Some(key) => AccessGuard::with_owned_value(key),
+            None => page(self.entry_ranges(n).unwrap().0),
+        }
     }
 
     pub(crate) fn entry_ranges(&self, n: usize) -> Option<(Range<usize>, Range<usize>)> {
@@ -748,10 +808,32 @@ impl<'a> LeafAccessor<'a> {
     }
 }
 
+// A key in two pieces: the bytes kept once by the page it was read from, then the rest
+pub(crate) type Parts<'a> = [&'a [u8]; 2];
+
+// The key a page keeps as `shared` once and `rest`: `rest` when nothing is shared, else rebuilt in
+// `buffer`, whose shared part stays while a walk is on that page
+pub(crate) fn whole_key<'b>(buffer: &'b mut Vec<u8>, shared: &[u8], rest: &'b [u8]) -> &'b [u8] {
+    if shared.is_empty() {
+        return rest;
+    }
+    buffer.truncate(usize::from(buffer.starts_with(shared)) * shared.len());
+    buffer.extend_from_slice(&shared[buffer.len()..]);
+    buffer.extend_from_slice(rest);
+    buffer
+}
+
+pub(super) fn common(a: &Parts, b: &Parts) -> usize {
+    let (a, b) = (a[0].iter().chain(a[1]), b[0].iter().chain(b[1]));
+    a.zip(b).take_while(|(x, y)| x == y).count()
+}
+
 pub(super) struct LeafBuilder<'a, 'b> {
-    pairs: Vec<(&'a [u8], &'a [u8])>,
+    pairs: Vec<(Parts<'a>, &'a [u8])>,
     fixed_key_size: Option<usize>,
     fixed_value_size: Option<usize>,
+    // Whether a page keeps once what its keys begin with, at most 255 bytes
+    share: bool,
     total_key_bytes: usize,
     total_value_bytes: usize,
     page_allocator: &'b PageAllocator,
@@ -770,8 +852,9 @@ pub(super) struct OwnedEntryBuffer {
 }
 
 impl OwnedEntryBuffer {
-    fn store(&mut self, key: &[u8], value: &[u8]) -> (Range<usize>, Range<usize>) {
+    fn store(&mut self, [shared, key]: Parts, value: &[u8]) -> (Range<usize>, Range<usize>) {
         let key_start = self.data.len();
+        self.data.extend_from_slice(shared);
         self.data.extend_from_slice(key);
         let key_end = self.data.len();
         self.data.extend_from_slice(value);
@@ -802,7 +885,7 @@ impl OwnedEntryBuffer {
                 continue;
             }
             let entry = accessor.entry(index).unwrap();
-            retained.push(self.store(entry.key(), entry.value()));
+            retained.push(self.store(entry.key_parts(), entry.value()));
         }
         debug_assert_eq!(next_removed, removed_indexes.len());
         if back {
@@ -818,13 +901,13 @@ impl OwnedEntryBuffer {
 
     // Appends one pair, which must be greater than every buffered entry.
     pub(super) fn push_back(&mut self, key: &[u8], value: &[u8]) {
-        let pair = self.store(key, value);
+        let pair = self.store([&[], key], value);
         self.pairs.push_back(pair);
     }
 
     // Prepends one pair, which must be smaller than every buffered entry.
     pub(super) fn push_front(&mut self, key: &[u8], value: &[u8]) {
-        let pair = self.store(key, value);
+        let pair = self.store([&[], key], value);
         self.pairs.push_front(pair);
     }
 
@@ -843,7 +926,7 @@ impl OwnedEntryBuffer {
         if back {
             for index in range {
                 let entry = accessor.entry(index).unwrap();
-                let pair = self.store(entry.key(), entry.value());
+                let pair = self.store(entry.key_parts(), entry.value());
                 self.pairs.push_back(pair);
             }
         } else {
@@ -851,7 +934,7 @@ impl OwnedEntryBuffer {
             // the front.
             for index in range.rev() {
                 let entry = accessor.entry(index).unwrap();
-                let pair = self.store(entry.key(), entry.value());
+                let pair = self.store(entry.key_parts(), entry.value());
                 self.pairs.push_front(pair);
             }
         }
@@ -905,6 +988,7 @@ impl<'a, 'b> LeafBuilder<'a, 'b> {
             pairs: Vec::with_capacity(capacity),
             fixed_key_size,
             fixed_value_size,
+            share: false,
             total_key_bytes: 0,
             total_value_bytes: 0,
             page_allocator,
@@ -912,8 +996,20 @@ impl<'a, 'b> LeafBuilder<'a, 'b> {
         }
     }
 
+    // Pages keep once what their keys begin with when `on`, which is for keys that compare as
+    // their bytes. A tree of unit values (a multimap's value tree, copied inline as it is) shares
+    // none.
+    pub(super) fn sharing(mut self, on: bool) -> Self {
+        self.share = on && self.fixed_value_size != Some(0);
+        self
+    }
+
     pub(super) fn push(&mut self, key: &'a [u8], value: &'a [u8]) {
-        self.total_key_bytes += key.len();
+        self.push_parts([&[], key], value);
+    }
+
+    pub(super) fn push_parts(&mut self, key: Parts<'a>, value: &'a [u8]) {
+        self.total_key_bytes += key[0].len() + key[1].len();
         self.total_value_bytes += value.len();
         self.pairs.push((key, value));
     }
@@ -944,15 +1040,28 @@ impl<'a, 'b> LeafBuilder<'a, 'b> {
                 continue;
             }
             let entry = accessor.entry(i).unwrap();
-            self.push(entry.key(), entry.value());
+            self.push_parts(entry.key_parts(), entry.value());
         }
         debug_assert_eq!(next_except, except.len());
     }
 
+    // What a page of `pairs` keeps once, and the bytes its keys and its values then take
+    fn measure(&self, pairs: &[(Parts<'a>, &'a [u8])]) -> (usize, usize, usize) {
+        let shared = if self.share {
+            common(&pairs[0].0, &pairs[pairs.len() - 1].0).min(255)
+        } else {
+            0
+        };
+        let keys: usize = pairs.iter().map(|([a, b], _)| a.len() + b.len()).sum();
+        let values: usize = pairs.iter().map(|(_, value)| value.len()).sum();
+        (shared, keys - shared * (pairs.len() - 1), values)
+    }
+
     pub(super) fn should_split(&self) -> bool {
+        let (_, keys, values) = self.measure(&self.pairs);
         leaf_split_required(
             self.pairs.len(),
-            self.total_key_bytes + self.total_value_bytes,
+            keys + values,
             self.fixed_key_size,
             self.fixed_value_size,
             self.page_allocator.get_page_size(),
@@ -963,12 +1072,23 @@ impl<'a, 'b> LeafBuilder<'a, 'b> {
     pub(super) fn build_split<'txn, K: Key>(
         self,
     ) -> Result<(PageMut<'txn>, Cow<'a, [u8]>, PageMut<'txn>)> {
+        self.build_split_at::<K>(None)
+    }
+
+    // As `build_split`. With the pair inserted or updated at `at` (`fresh` when it is new), the
+    // cut is the first of three places whose sides take the fewest pages. A new pair that ends a
+    // run (nothing after it, or sharing 4 more bytes with the pair before than after) lists after
+    // it, before it, half; another insert or an update half, after, before.
+    pub(super) fn build_split_at<'txn, K: Key>(
+        mut self,
+        at: Option<(usize, bool)>,
+    ) -> Result<(PageMut<'txn>, Cow<'a, [u8]>, PageMut<'txn>)> {
         let total_size = self.total_key_bytes + self.total_value_bytes;
         let mut division = 0;
         let mut first_split_key_bytes = 0;
         let mut first_split_value_bytes = 0;
-        for (key, value) in self.pairs.iter().take(self.pairs.len() - 1) {
-            first_split_key_bytes += key.len();
+        for ([shared, key], value) in self.pairs.iter().take(self.pairs.len() - 1) {
+            first_split_key_bytes += shared.len() + key.len();
             first_split_value_bytes += value.len();
             division += 1;
             if first_split_key_bytes + first_split_value_bytes >= total_size / 2 {
@@ -981,60 +1101,20 @@ impl<'a, 'b> LeafBuilder<'a, 'b> {
         // (e.g. merging a leaf full of tiny pairs with one containing a huge value)
         let max_pairs = usize::from(u16::MAX);
         assert!(self.pairs.len() <= 2 * max_pairs);
-        let clamped = division.clamp(self.pairs.len().saturating_sub(max_pairs), max_pairs);
-        if clamped != division {
-            division = clamped;
-            first_split_key_bytes = self.pairs[..division].iter().map(|(k, _)| k.len()).sum();
-            first_split_value_bytes = self.pairs[..division].iter().map(|(_, v)| v.len()).sum();
-        }
+        let division = division.clamp(self.pairs.len().saturating_sub(max_pairs), max_pairs);
 
-        let required_size =
-            self.required_bytes(division, first_split_key_bytes + first_split_value_bytes);
-        let mut page1 = self
-            .page_allocator
-            .allocate(required_size, self.allocated_pages)?;
-        let mut builder = RawLeafBuilder::new(
-            page1.memory_mut(),
-            division,
-            self.fixed_key_size,
-            self.fixed_value_size,
-            first_split_key_bytes,
-        );
-        for (key, value) in self.pairs.iter().take(division) {
-            builder.append(key, value);
-        }
-        drop(builder);
-
-        let required_size = self.required_bytes(
-            self.pairs.len() - division,
-            self.total_key_bytes + self.total_value_bytes
-                - first_split_key_bytes
-                - first_split_value_bytes,
-        );
-        let mut page2 = self
-            .page_allocator
-            .allocate(required_size, self.allocated_pages)?;
-        let mut builder = RawLeafBuilder::new(
-            page2.memory_mut(),
-            self.pairs.len() - division,
-            self.fixed_key_size,
-            self.fixed_value_size,
-            self.total_key_bytes - first_split_key_bytes,
-        );
-        for (key, value) in &self.pairs[division..] {
-            builder.append(key, value);
-        }
-        drop(builder);
-
-        let separator = branch_separator::<K>(self.pairs[division - 1].0, self.pairs[division].0);
-        Ok((page1, separator, page2))
+        let (left, right) = (&self.pairs[division - 1].0, &self.pairs[division].0);
+        let separator = branch_separator::<K>(&left.concat(), &right.concat()).into_owned();
+        let second = Self {
+            pairs: self.pairs.split_off(division),
+            ..self
+        };
+        Ok((self.build()?, Cow::Owned(separator), second.build()?))
     }
 
     pub(super) fn build<'txn>(self) -> Result<PageMut<'txn>> {
-        let required_size = self.required_bytes(
-            self.pairs.len(),
-            self.total_key_bytes + self.total_value_bytes,
-        );
+        let (shared, key_bytes, value_bytes) = self.measure(&self.pairs);
+        let required_size = self.required_bytes(self.pairs.len(), key_bytes + value_bytes);
         let mut page = self
             .page_allocator
             .allocate(required_size, self.allocated_pages)?;
@@ -1043,12 +1123,20 @@ impl<'a, 'b> LeafBuilder<'a, 'b> {
             self.pairs.len(),
             self.fixed_key_size,
             self.fixed_value_size,
-            self.total_key_bytes,
+            key_bytes,
         );
-        for (key, value) in self.pairs {
-            builder.append(key, value);
+        for (i, ([a, b], value)) in self.pairs.iter().enumerate() {
+            let skip = if i == 0 { 0 } else { shared };
+            builder.append_parts(
+                &a[skip.min(a.len())..],
+                &b[skip.saturating_sub(a.len())..],
+                value,
+            );
         }
         drop(builder);
+        if shared > 0 {
+            page.memory_mut()[..2].copy_from_slice(&[SHARING_LEAF, u8::try_from(shared).unwrap()]);
+        }
         Ok(page)
     }
 }
@@ -1169,7 +1257,8 @@ pub(super) fn retained_after_removals(
         .map(|&index| accessor.length_of_pairs(index, index + 1))
         .sum();
     let retained_pairs = accessor.num_pairs() - removed_indexes.len();
-    let retained_bytes = accessor.length_of_pairs(0, accessor.num_pairs()) - removed_bytes;
+    let retained_bytes = accessor.length_of_pairs(0, accessor.num_pairs()) - removed_bytes
+        + accessor.prefix().len() * usize::from(removed_indexes.first() == Some(&0));
     (retained_pairs, retained_bytes)
 }
 
@@ -1177,7 +1266,8 @@ pub(super) fn retained_after_removals(
 // and rewriting all fields if any dynamically sized fields are written
 // Layout is:
 // 1 byte: type
-// 1 byte: reserved (padding to 32bits aligned)
+// 1 byte: how many leading bytes of the first key every later key begins with, and is stored
+//         without
 // 2 bytes: num_entries (number of pairs)
 // (optional) repeating (num_entries times):
 // 4 bytes: key_end
@@ -1225,6 +1315,7 @@ impl<'a> RawLeafBuilder<'a> {
         key_bytes: usize,
     ) -> Self {
         page[0] = LEAF;
+        page[1] = 0;
         page[2..4].copy_from_slice(&u16::try_from(num_pairs).unwrap().to_le_bytes());
         #[cfg(debug_assertions)]
         {
@@ -1290,8 +1381,13 @@ impl<'a> RawLeafBuilder<'a> {
     }
 
     pub(crate) fn append(&mut self, key: &[u8], value: &[u8]) {
+        self.append_parts(&[], key, value);
+    }
+
+    // Appends a pair whose key is the bytes of `head` then those of `key`
+    fn append_parts(&mut self, head: &[u8], key: &[u8], value: &[u8]) {
         if let Some(key_width) = self.fixed_key_size {
-            assert_eq!(key_width, key.len());
+            assert_eq!(key_width, head.len() + key.len());
         }
         if let Some(value_width) = self.fixed_value_size {
             assert_eq!(value_width, value.len());
@@ -1308,13 +1404,15 @@ impl<'a> RawLeafBuilder<'a> {
         };
 
         let n = self.pairs_written;
+        let key_end = key_offset + head.len() + key.len();
         if self.fixed_key_size.is_none() {
             let offset = 4 + size_of::<u32>() * n;
             self.page[offset..(offset + size_of::<u32>())]
-                .copy_from_slice(&u32::try_from(key_offset + key.len()).unwrap().to_le_bytes());
+                .copy_from_slice(&u32::try_from(key_end).unwrap().to_le_bytes());
         }
-        self.page[key_offset..(key_offset + key.len())].copy_from_slice(key);
-        let written_key_len = key_offset + key.len() - self.key_section_start();
+        self.page[key_offset..(key_offset + head.len())].copy_from_slice(head);
+        self.page[(key_offset + head.len())..key_end].copy_from_slice(key);
+        let written_key_len = key_end - self.key_section_start();
         assert!(written_key_len <= self.provisioned_key_bytes);
 
         if self.fixed_value_size.is_none() {
@@ -1367,7 +1465,7 @@ impl<'b> LeafMutator<'b> {
         fixed_key_size: Option<usize>,
         fixed_value_size: Option<usize>,
     ) -> Self {
-        assert_eq!(page[0], LEAF);
+        assert!(matches!(page[0], LEAF | SHARING_LEAF));
         Self {
             page,
             fixed_key_size,
@@ -1491,7 +1589,10 @@ impl<'b> LeafMutator<'b> {
         let num_pairs = accessor.num_pairs();
         let last_key_end = accessor.key_end(accessor.num_pairs() - 1).unwrap();
         let last_value_end = accessor.value_end(accessor.num_pairs() - 1).unwrap();
-        let shift_key_start = accessor.key_start(i).unwrap_or(last_key_end);
+        // A first pair begins after the bytes the page keeps once, which stay where they are, so
+        // `key` is stored without them
+        let shift_key_start = accessor.key_start(i).unwrap_or(last_key_end)
+            + usize::from(i == 0) * accessor.prefix().len();
         let shift_value_start = accessor.value_start(i).unwrap_or(last_value_end);
 
         // Update all the pointers
@@ -1580,7 +1681,8 @@ impl<'b> LeafMutator<'b> {
         let num_pairs = accessor.num_pairs();
         assert!(i < num_pairs);
         assert!(num_pairs > 1);
-        let key_start = accessor.key_start(i).unwrap();
+        let key_start =
+            accessor.key_start(i).unwrap() + usize::from(i == 0) * accessor.prefix().len();
         let key_end = accessor.key_end(i).unwrap();
         let value_start = accessor.value_start(i).unwrap();
         let value_end = accessor.value_end(i).unwrap();
@@ -1669,7 +1771,9 @@ impl<'b> LeafMutator<'b> {
             let mut key_bytes = 0;
             let mut value_bytes = 0;
             for &index in indices {
-                let (key, value) = accessor.entry_ranges(index).unwrap();
+                let (mut key, value) = accessor.entry_ranges(index).unwrap();
+                // What the page keeps once stays, and begins the next pair
+                key.start += usize::from(index == 0) * accessor.prefix().len();
                 key_bytes += key.len();
                 value_bytes += value.len();
                 key_ranges.push(key);
@@ -1875,7 +1979,7 @@ impl<'a> LeafPageMut<'a> {
         fixed_key_size: Option<usize>,
         fixed_value_size: Option<usize>,
     ) -> Self {
-        debug_assert_eq!(page.memory()[0], LEAF);
+        debug_assert!(matches!(page.memory()[0], LEAF | SHARING_LEAF));
         Self {
             page,
             fixed_key_size,

@@ -2,7 +2,7 @@ use crate::sync::Mutex;
 use crate::tree_store::btree::{PagePath, UntypedBtree, UntypedBtreeMut, btree_stats};
 use crate::tree_store::btree_base::{
     BRANCH, BranchAccessor, BranchMutator, Checksum, DEFERRED, LEAF, LeafAccessor, LeafPageMut,
-    MAX_BTREE_DEPTH, PageType,
+    MAX_BTREE_DEPTH, PageType, SHARING_LEAF,
 };
 use crate::tree_store::btree_pack::pack_tree;
 use crate::tree_store::multimap_btree::DynamicCollectionType::{Inline, SubtreeV2};
@@ -52,7 +52,7 @@ fn multimap_stats_helper(
     let page = mem.get_page(page_number, hint)?;
     let node_mem = page.memory();
     match node_mem[0] {
-        LEAF => {
+        LEAF | SHARING_LEAF => {
             let accessor = LeafAccessor::new(
                 page.memory(),
                 fixed_key_size,
@@ -219,7 +219,7 @@ pub(super) fn relocate_subtrees(
     new_page.memory_mut().copy_from_slice(old_page.memory());
 
     match old_page.memory()[0] {
-        LEAF => {
+        LEAF | SHARING_LEAF => {
             let mut leaf_page = LeafPageMut::new(
                 new_page,
                 key_size,

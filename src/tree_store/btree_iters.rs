@@ -1,19 +1,24 @@
-use crate::Result;
 use crate::tree_store::btree_base::BranchAccessor;
 use crate::tree_store::btree_base::PageType;
 use crate::tree_store::page_store::{Page, PageHint, PageImpl};
 use crate::tree_store::{PageNumber, PageResolver};
 use crate::types::{Key, Value};
+use crate::{AccessGuard, Result};
 use Bound::{Excluded, Included, Unbounded};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::borrow::Borrow;
+use core::cell::OnceCell;
+use core::cmp::Ordering;
 use core::marker::PhantomData;
 use core::ops::Bound;
 use core::ops::{Range, RangeBounds};
 
 pub(crate) struct EntryGuard<K: Key, V: Value> {
     page: PageImpl,
+    // What the page keeps once of the key, and the whole key, built only when it is asked for
+    prefix: Range<usize>,
+    key: OnceCell<Vec<u8>>,
     key_range: Range<usize>,
     value_range: Range<usize>,
     _key_type: PhantomData<K>,
@@ -21,9 +26,16 @@ pub(crate) struct EntryGuard<K: Key, V: Value> {
 }
 
 impl<K: Key, V: Value> EntryGuard<K, V> {
-    pub(super) fn new(page: PageImpl, key_range: Range<usize>, value_range: Range<usize>) -> Self {
+    pub(super) fn new(
+        page: PageImpl,
+        prefix: Range<usize>,
+        key_range: Range<usize>,
+        value_range: Range<usize>,
+    ) -> Self {
         Self {
             page,
+            prefix,
+            key: OnceCell::new(),
             key_range,
             value_range,
             _key_type: PhantomData,
@@ -32,23 +44,54 @@ impl<K: Key, V: Value> EntryGuard<K, V> {
     }
 
     pub(super) fn key_bytes(&self) -> &[u8] {
-        &self.page.memory()[self.key_range.clone()]
+        let [shared, rest] = self.key_parts();
+        if shared.is_empty() {
+            return rest;
+        }
+        self.key.get_or_init(|| [shared, rest].concat())
+    }
+
+    // The key against `bound`, without building it: a page keeps part of a key once only when
+    // keys compare as their bytes
+    pub(super) fn compare_key(&self, bound: &[u8]) -> Ordering {
+        let [shared, rest] = self.key_parts();
+        if shared.is_empty() {
+            return K::compare(rest, bound);
+        }
+        let (head, tail) = bound.split_at(shared.len().min(bound.len()));
+        shared.cmp(head).then_with(|| rest.cmp(tail))
+    }
+
+    fn key_parts(&self) -> [&[u8]; 2] {
+        let page = self.page.memory();
+        [&page[self.prefix.clone()], &page[self.key_range.clone()]]
+    }
+
+    // The page, and where in it are what it keeps once of the key, the rest of the key, and the value
+    pub(crate) fn into_lent(self) -> (PageImpl, [Range<usize>; 3]) {
+        (self.page, [self.prefix, self.key_range, self.value_range])
     }
 
     pub(crate) fn key_data(&self) -> Vec<u8> {
-        self.page.memory()[self.key_range.clone()].to_vec()
+        self.key_bytes().to_vec()
     }
 
     pub(crate) fn key(&self) -> K::SelfType<'_> {
-        K::from_bytes(&self.page.memory()[self.key_range.clone()])
+        K::from_bytes(self.key_bytes())
     }
 
     pub(crate) fn value(&self) -> V::SelfType<'_> {
         V::from_bytes(&self.page.memory()[self.value_range.clone()])
     }
 
-    pub(crate) fn into_raw(self) -> (PageImpl, Range<usize>, Range<usize>) {
-        (self.page, self.key_range, self.value_range)
+    // A guard over the key, the page, and the value's range in it
+    pub(crate) fn into_raw<'g>(self) -> (AccessGuard<'g, K>, PageImpl, Range<usize>) {
+        let key = if self.prefix.is_empty() {
+            AccessGuard::with_page(self.page.clone(), self.key_range)
+        } else {
+            AccessGuard::with_owned_value(self.key_parts().concat())
+        };
+        (key, self.page, self.value_range)
     }
 }
 

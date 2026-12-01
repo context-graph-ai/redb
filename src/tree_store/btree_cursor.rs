@@ -21,6 +21,9 @@ use core::ops::Bound;
 use core::ops::Bound::{Excluded, Included, Unbounded};
 use core::ops::Range;
 
+mod lent_range;
+pub use lent_range::LentRange;
+
 #[derive(Clone)]
 struct Branch {
     page: PageImpl,
@@ -236,22 +239,24 @@ where
 }
 
 fn entry<K: Key + 'static, V: Value + 'static>(leaf: &Leaf, position: usize) -> EntryGuard<K, V> {
-    let (key, value) = LeafAccessor::new(leaf.page.memory(), K::fixed_width(), V::fixed_width())
+    let accessor = LeafAccessor::new(leaf.page.memory(), K::fixed_width(), V::fixed_width());
+    let (key, value) = accessor
         .entry_ranges(position)
         .expect("cursor entry must exist");
-    EntryGuard::new(leaf.page.clone(), key, value)
+    EntryGuard::new(leaf.page.clone(), accessor.prefix_of(position), key, value)
 }
 
 fn entry_ref<K: Key + 'static, V: Value + 'static>(
     leaf: &Leaf,
     position: usize,
 ) -> EntryRef<'_, K, V> {
-    let (key_range, value_range) =
-        LeafAccessor::new(leaf.page.memory(), K::fixed_width(), V::fixed_width())
-            .entry_ranges(position)
-            .expect("cursor entry must exist");
+    let accessor = LeafAccessor::new(leaf.page.memory(), K::fixed_width(), V::fixed_width());
+    let (key_range, value_range) = accessor
+        .entry_ranges(position)
+        .expect("cursor entry must exist");
     EntryRef {
         page: &leaf.page,
+        key: accessor.owned_key(position),
         key_range,
         value_range,
         _key_type: PhantomData,
@@ -263,8 +268,8 @@ fn key_data<K: Key + 'static, V: Value + 'static>(leaf: &Leaf, position: usize) 
     LeafAccessor::new(leaf.page.memory(), K::fixed_width(), V::fixed_width())
         .entry(position)
         .expect("cursor entry must exist")
-        .key()
-        .to_vec()
+        .whole_key()
+        .into_owned()
 }
 
 // The key a scan reseeks past after this leaf is flushed or spliced away: the
@@ -442,6 +447,8 @@ impl InsertRun {
 
 pub(super) struct EntryRef<'a, K: Key + 'static, V: Value + 'static> {
     page: &'a PageImpl,
+    // The whole key, when the page keeps part of it once
+    key: Option<Vec<u8>>,
     key_range: Range<usize>,
     value_range: Range<usize>,
     _key_type: PhantomData<K>,
@@ -450,21 +457,27 @@ pub(super) struct EntryRef<'a, K: Key + 'static, V: Value + 'static> {
 
 impl<K: Key + 'static, V: Value + 'static> EntryRef<'_, K, V> {
     pub(super) fn key_bytes(&self) -> &[u8] {
-        &self.page.memory()[self.key_range.clone()]
+        self.key
+            .as_deref()
+            .unwrap_or(&self.page.memory()[self.key_range.clone()])
     }
 
     // Guards over the entry that outlive this borrow of the cursor. They stay
     // valid as long as the tree is not mutated, which the compiler enforces
     // once the caller ties them to a borrow of the cursor's owner.
     pub(super) fn to_guards<'g>(&self) -> (AccessGuard<'g, K>, AccessGuard<'g, V>) {
+        let key = match &self.key {
+            Some(key) => AccessGuard::with_owned_value(key.clone()),
+            None => AccessGuard::with_page(self.page.clone(), self.key_range.clone()),
+        };
         (
-            AccessGuard::with_page(self.page.clone(), self.key_range.clone()),
+            key,
             AccessGuard::with_page(self.page.clone(), self.value_range.clone()),
         )
     }
 
     pub(super) fn key(&self) -> K::SelfType<'_> {
-        K::from_bytes(&self.page.memory()[self.key_range.clone()])
+        K::from_bytes(self.key_bytes())
     }
 
     pub(super) fn value(&self) -> V::SelfType<'_> {
@@ -1196,13 +1209,15 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> CursorMut<'a, 'b, K, V> {
             .as_ref()
             .expect("cursor must be positioned")
             .leaf;
-        let (key_range, value_range) =
-            LeafAccessor::new(leaf.page.memory(), K::fixed_width(), V::fixed_width())
-                .entry_ranges(index)
-                .expect("removed cursor entry must exist");
+        let accessor = LeafAccessor::new(leaf.page.memory(), K::fixed_width(), V::fixed_width());
+        let (_, value_range) = accessor
+            .entry_ranges(index)
+            .expect("removed cursor entry must exist");
         let page = leaf.page.to_arc();
         (
-            AccessGuard::with_arc_page(page.clone(), key_range),
+            accessor.key_guard(index, |range| {
+                AccessGuard::with_arc_page(page.clone(), range)
+            }),
             AccessGuard::with_arc_page(page, value_range),
         )
     }
@@ -1789,11 +1804,8 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursor<K, V> {
 fn entry_guards<K: Key + 'static, V: Value + 'static>(
     entry: EntryGuard<K, V>,
 ) -> (AccessGuard<'static, K>, AccessGuard<'static, V>) {
-    let (page, key_range, value_range) = entry.into_raw();
-    (
-        AccessGuard::with_page(page.clone(), key_range),
-        AccessGuard::with_page(page, value_range),
-    )
+    let (key, page, value_range) = entry.into_raw();
+    (key, AccessGuard::with_page(page, value_range))
 }
 
 // The tree-level cursor behind the public `CursorMut`: one gap cursor that
@@ -2334,7 +2346,7 @@ impl<'a, K: Key + 'static, V: Value + 'static> RangeMut<'a, K, V> {
             let key = LeafAccessor::new(&batch.leaf_bytes, K::fixed_width(), V::fixed_width())
                 .entry(index)
                 .expect("snapshot entry must exist")
-                .key();
+                .whole_key();
             let mut helper: MutateHelper<'_, '_, K, V> = MutateHelper::new(
                 &mut *self.tree.root,
                 &self.tree.page_allocator,
@@ -2344,7 +2356,7 @@ impl<'a, K: Key + 'static, V: Value + 'static> RangeMut<'a, K, V> {
             // In-place deletion must be disabled: the other end's pending
             // snapshot and any deferred-removal guards handed to the caller
             // may share the buffer of the live leaf containing this key.
-            let result = helper.delete_key(key, false);
+            let result = helper.delete_key(&key, false);
             self.tree.drain_freed();
             match result {
                 Ok(removed) => debug_assert!(removed.is_some()),

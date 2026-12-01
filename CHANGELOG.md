@@ -8,6 +8,9 @@ Changes, each described in the README section of the same name:
 - Refusing growth, and failed reads
 - Checking pages when they are read
 - Reading and writing without copying
+Bytes on disk: differ from redb 5.0.0; each difference carries a mark (README, "Files from other
+builds").
+
 # redb - Changelog
 
 ## 5.0.0 - 2026-11-18

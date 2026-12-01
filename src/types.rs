@@ -258,6 +258,11 @@ pub trait Key: Value {
     fn min_encoded_key() -> Option<Cow<'static, [u8]>> {
         None
     }
+
+    /// Whether `compare` orders keys as their bytes, so a leaf may keep their shared start once
+    fn compares_as_bytes() -> bool {
+        false
+    }
 }
 
 impl Value for () {
@@ -560,6 +565,10 @@ impl Key for &[u8] {
     // Encodings order as their bytes, so the empty one sorts below them all
     fn min_encoded_key() -> Option<Cow<'static, [u8]>> {
         Some(Cow::Borrowed(&[]))
+    }
+
+    fn compares_as_bytes() -> bool {
+        true
     }
 }
 

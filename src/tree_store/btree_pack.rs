@@ -16,6 +16,7 @@ use crate::tree_store::btree_base::{
 use crate::tree_store::page_store::{Page, PageImpl};
 use crate::tree_store::{PageAllocator, PageHint, PageNumber, PageTracker, RawLeafBuilder};
 use crate::{Result, StorageError};
+use alloc::borrow::Cow;
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -23,6 +24,9 @@ use core::ops::Range;
 
 // The order of the page that a branch may grow to when its leaves are packed
 const MAX_PACKED_BRANCH_ORDER: u8 = 2;
+
+// A pair of a leaf being packed: the index of its leaf, its whole key, and its value
+type Pair<'a> = (usize, Cow<'a, [u8]>, &'a [u8]);
 
 // A child of a branch, with the key that the branch holds after it. The last child has none
 #[derive(Clone)]
@@ -180,7 +184,7 @@ impl<'a> Packer<'a> {
         }
         // The pairs of the leaves in order, each with the index of its leaf, and the range of
         // them that each leaf holds. A leaf that was not read stands as one empty pair
-        let mut pairs: Vec<(usize, &[u8], &[u8])> = vec![];
+        let mut pairs: Vec<Pair<'_>> = vec![];
         let mut ranges: Vec<Range<usize>> = vec![];
         for (i, leaf) in leaves.iter().enumerate() {
             let start = pairs.len();
@@ -188,10 +192,10 @@ impl<'a> Packer<'a> {
                 let accessor = LeafAccessor::new(leaf.memory(), self.key_width, self.value_width);
                 for j in 0..accessor.num_pairs() {
                     let entry = accessor.entry(j).unwrap();
-                    pairs.push((i, entry.key(), entry.value()));
+                    pairs.push((i, entry.whole_key(), entry.value()));
                 }
             } else {
-                pairs.push((i, &[], &[]));
+                pairs.push((i, Cow::Borrowed(&[]), &[]));
             }
             ranges.push(start..pairs.len());
         }
@@ -236,7 +240,7 @@ impl<'a> Packer<'a> {
     fn plan_leaves(
         &self,
         children: &[Child],
-        pairs: &[(usize, &[u8], &[u8])],
+        pairs: &[Pair<'_>],
         ranges: &[Range<usize>],
         branch_size: usize,
         is_root: bool,
@@ -244,7 +248,7 @@ impl<'a> Packer<'a> {
         let page_size = self.page_allocator.get_page_size();
         // A leaf that was not read counts as a full page, which no pair fits with, so it is left
         // as it is
-        let pair_bytes = |(leaf, key, value): &(usize, &[u8], &[u8])| {
+        let pair_bytes = |(leaf, key, value): &Pair<'_>| {
             if children[*leaf].page.page_order == 0 {
                 key.len() + value.len()
             } else {
@@ -398,7 +402,7 @@ impl<'a> Packer<'a> {
         Ok(Some(new_children))
     }
 
-    fn build_leaf(&self, pairs: &[(usize, &[u8], &[u8])]) -> Result<PageNumber> {
+    fn build_leaf(&self, pairs: &[Pair<'_>]) -> Result<PageNumber> {
         let mut builder = LeafBuilder::new(
             self.page_allocator,
             &self.allocated,
@@ -488,13 +492,13 @@ pub(crate) fn check_tree(
                 let entry = accessor.entry(i).unwrap();
                 if i > 0 {
                     let previous = accessor.entry(i - 1).unwrap();
-                    assert!(compare(previous.key(), entry.key()).is_lt());
+                    assert!(compare(&previous.whole_key(), &entry.whole_key()).is_lt());
                 }
                 visit_value(entry.value());
             }
             (
-                accessor.entry(0).unwrap().key().to_vec(),
-                accessor.last_entry().key().to_vec(),
+                accessor.entry(0).unwrap().whole_key().to_vec(),
+                accessor.last_entry().whole_key().to_vec(),
                 0,
             )
         }

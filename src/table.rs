@@ -2,13 +2,14 @@ use crate::KeyRange;
 use crate::db::TransactionGuard;
 use crate::sealed::Sealed;
 use crate::sync::Mutex;
+use crate::tree_store::page_store::{Page, PageImpl};
 use crate::tree_store::{
     AccessGuardMutInPlace, Btree, BtreeCursor, BtreeCursorMut, BtreeCursorRange, BtreeExtractIf,
     BtreeHeader, BtreeMut, MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, PageAllocator, PageHint, PageNumber,
-    PageResolver, PageTracker, RawBtree, ScopedBorrow,
+    PageResolver, PageTracker, RawBtree, ScopedBorrow, whole_key,
 };
 use crate::types::{Key, MutInPlaceValue, Value};
-use crate::{AccessGuard, AccessGuardMut, CursorError, StorageError, WriteTransaction};
+use crate::{AccessGuard, AccessGuardMut, CursorError, LentRange, StorageError, WriteTransaction};
 use crate::{Result, TableHandle};
 use alloc::string::String;
 use alloc::string::ToString;
@@ -16,7 +17,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::fmt::{Debug, Formatter};
-use core::ops::Bound;
+use core::ops::{Bound, RangeBounds};
 
 /// Informational storage stats about a table
 #[derive(Debug)]
@@ -765,6 +766,28 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTable<K, V> {
             self.transaction_guard.clone(),
         ))
     }
+
+    /// A walk forward over `range` that lends each pair as [`Range::next_lent`] does. Both ends
+    /// are found now, so damage under either is reported here; it keeps the transaction alive
+    pub fn lent_range<'a, KR: Borrow<K::SelfType<'a>>>(
+        &self,
+        range: impl RangeBounds<KR>,
+    ) -> Result<LentRange<'static, K, V>> {
+        lent_bounds::<K, _, _>(range, |bounds| self.tree.lent_range(bounds))
+    }
+}
+
+// Calls `walk` with `range`'s bounds as the key bytes they are, copying none of them
+fn lent_bounds<'a, K: Key + 'static, KR: Borrow<K::SelfType<'a>>, T>(
+    range: impl RangeBounds<KR>,
+    walk: impl FnOnce((Bound<&[u8]>, Bound<&[u8]>)) -> T,
+) -> T {
+    let lower = range.start_bound().map(|key| K::as_bytes(key.borrow()));
+    let upper = range.end_bound().map(|key| K::as_bytes(key.borrow()));
+    walk((
+        lower.as_ref().map(AsRef::as_ref),
+        upper.as_ref().map(AsRef::as_ref),
+    ))
 }
 
 impl<K: Key + 'static, V: Value + 'static> ReadableTableMetadata for ReadOnlyTable<K, V> {
@@ -920,6 +943,9 @@ impl<
     }
 }
 
+// A page, and the ranges in it of what it keeps once of a key, the rest of the key, and the value
+type LentPair = (PageImpl, [core::ops::Range<usize>; 3]);
+
 /// An iterator over the entries of a table in a range of keys, in key order
 ///
 /// Returned by [`ReadableTable::range`] and [`ReadableTable::iter`]. It holds the pages it reads,
@@ -927,6 +953,8 @@ impl<
 #[derive(Clone)]
 pub struct Range<'a, K: Key + 'static, V: Value + 'static> {
     inner: BtreeCursorRange<K, V>,
+    // A buffer for a key rebuilt from its parts, and the page and parts `next_lent` last lent
+    lent: (Vec<u8>, Option<LentPair>),
     _transaction_guard: Arc<TransactionGuard>,
     // Keeps the table borrowed for as long as the range is alive; see `ScopedBorrow`
     _lifetime: ScopedBorrow<'a>,
@@ -936,9 +964,25 @@ impl<K: Key + 'static, V: Value + 'static> Range<'_, K, V> {
     pub(super) fn new(inner: BtreeCursorRange<K, V>, guard: Arc<TransactionGuard>) -> Self {
         Self {
             inner,
+            lent: (Vec::new(), None),
             _transaction_guard: guard,
             _lifetime: ScopedBorrow::default(),
         }
+    }
+
+    /// Returns the next pair, lent until the range is next used, without copying the key
+    pub fn next_lent(&mut self) -> Result<Option<(K::SelfType<'_>, V::SelfType<'_>)>> {
+        let Some(entry) = self.inner.next().transpose()? else {
+            return Ok(None);
+        };
+        let (buffer, held) = &mut self.lent;
+        let (page, [prefix, key, value]) = held.insert(entry.into_lent());
+        let page = page.memory();
+        let key = whole_key(buffer, &page[prefix.clone()], &page[key.clone()]);
+        Ok(Some((
+            K::from_bytes(key),
+            V::from_bytes(&page[value.clone()]),
+        )))
     }
 }
 
@@ -974,8 +1018,7 @@ impl<'a, K: Key + 'static, V: Value + 'static> Iterator for Range<'a, K, V> {
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next().map(|x| {
             x.map(|entry| {
-                let (page, key_range, value_range) = entry.into_raw();
-                let key = AccessGuard::with_page(page.clone(), key_range);
+                let (key, page, value_range) = entry.into_raw();
                 let value = AccessGuard::with_page(page, value_range);
                 (key, value)
             })
@@ -987,8 +1030,7 @@ impl<K: Key + 'static, V: Value + 'static> DoubleEndedIterator for Range<'_, K, 
     fn next_back(&mut self) -> Option<Self::Item> {
         self.inner.next_back().map(|x| {
             x.map(|entry| {
-                let (page, key_range, value_range) = entry.into_raw();
-                let key = AccessGuard::with_page(page.clone(), key_range);
+                let (key, page, value_range) = entry.into_raw();
                 let value = AccessGuard::with_page(page, value_range);
                 (key, value)
             })

@@ -92,6 +92,12 @@ It is an opt-in option on the builder and changes nothing for a program that doe
 
 Promise: a program does not pay for bytes it does not use.
 
+- `Range::next_lent` is new. It returns the next key and value
+  borrowed until the range is used again, so no key is copied to the heap. A key of a leaf that
+  shares leading bytes (below) is rebuilt in one buffer that the range owns.
+- `ReadOnlyTable::lent_range` is new. It returns a `LentRange`, a walk forward whose `next_lent`
+  lends each pair in the same way. Both ends of the range are found when it is made, so damage
+  under either end is reported then.
 - `Table::insert_discard` is new. It inserts as `insert` does, without returning or copying the
   old value.
 - `ReadTransaction::root_bytes(table)` is new. It returns the size in bytes of the root page of a
@@ -105,6 +111,31 @@ These are plain additions. A program that does not call them gets what upstream 
 Boundary: while a peeked table lives, opening it or deleting it for writing, peeking it again, and
 committing the transaction are refused. A peeked table kept past the end of its transaction, and
 every guard taken from it, is the caller's duty: drop them before the transaction ends.
+
+- `Key::compares_as_bytes` is new, with a default of `false`. It says whether a key type orders keys
+  exactly as their bytes. Only `&[u8]` answers `true`.
+- A leaf of such keys keeps once the leading bytes that all its keys share, at most 255. Such a
+  leaf has a page type of its own, and its byte 1 holds their count. The first key is kept whole and
+  every later key without them. A tree whose values are the unit type, such as the value sets of a
+  multimap table, shares nothing and is written as upstream writes it. An edit in place leaves the
+  shared bytes where they are; a key that no longer begins with them rebuilds the leaf instead.
+- A compaction in `CompactionMode::Maximum` writes every leaf it packs as a plain redb leaf,
+  without shared key bytes, so a table whose keys have long shared beginnings can take more bytes
+  after it. Ordinary writes share again as they rewrite leaves.
+
+Boundary: see "Files from other builds" for what untouched redb does with these leaves.
+
+## Files from other builds
+
+This fork reads files written by redb 2.6 and by upstream redb as they wrote them. The two things it
+writes that upstream does not each carry a mark, so that upstream never reads them wrong:
+
+- A leaf whose keys share leading bytes (see "Smaller leaves") has page type 0x81, where upstream
+  writes 1. Byte 1 holds the count of shared bytes and is read only on that type. Upstream does not
+  know the type: it opens the file and reads the rows of every other leaf, and a call that reaches
+  such a leaf fails with an error or a panic, never with a wrong row.
+A file whose keys share nothing, or that holds no `&[u8]` keys, stays readable and writable by
+upstream. Do not expect this fork's file to match upstream's byte for byte.
 
 Bytes 3840 to 4095 of page 0 are contextdb's. The header ends at byte 320 and the first region starts
 at the page size, 4096 by default; this fork never writes or reads the bytes between, and contextdb

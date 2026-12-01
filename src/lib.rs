@@ -94,7 +94,7 @@ pub use table::{
     VacantEntry,
 };
 pub use transactions::{DatabaseStats, Durability, ReadTransaction, WriteTransaction};
-pub use tree_store::{AccessGuard, AccessGuardMut, AccessGuardMutInPlace, Savepoint};
+pub use tree_store::{AccessGuard, AccessGuardMut, AccessGuardMutInPlace, LentRange, Savepoint};
 pub use types::{Key, MutInPlaceValue, TypeName, Value};
 
 pub type Result<T = (), E = StorageError> = core::result::Result<T, E>;

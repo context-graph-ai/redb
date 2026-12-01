@@ -190,16 +190,16 @@ impl<K: Key + 'static, V: Value + 'static> BtreeCursorRange<K, V> {
     }
 
     fn entry_within_open_bound(&self, entry: &EntryGuard<K, V>, side: Side) -> bool {
-        let key = entry.key_bytes();
+        let key = |bound| entry.compare_key(bound);
         match side {
             Side::Front => match self.upper_bound.as_ref().map(Vec::as_slice) {
-                Included(bound) => K::compare(key, bound).is_le(),
-                Excluded(bound) => K::compare(key, bound).is_lt(),
+                Included(bound) => key(bound).is_le(),
+                Excluded(bound) => key(bound).is_lt(),
                 Unbounded => true,
             },
             Side::Back => match self.lower_bound.as_ref().map(Vec::as_slice) {
-                Included(bound) => K::compare(key, bound).is_ge(),
-                Excluded(bound) => K::compare(key, bound).is_gt(),
+                Included(bound) => key(bound).is_ge(),
+                Excluded(bound) => key(bound).is_gt(),
                 Unbounded => true,
             },
         }

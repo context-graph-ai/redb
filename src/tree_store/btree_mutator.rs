@@ -1,6 +1,6 @@
 use crate::tree_store::btree_base::{
     BRANCH, BranchAccessor, BranchBuilder, BranchMutator, Checksum, DEFERRED, LEAF, LeafAccessor,
-    LeafBuilder, LeafMutator, OwnedEntryBuffer, RawBranchBuilder, branch_separator,
+    LeafBuilder, LeafMutator, OwnedEntryBuffer, RawBranchBuilder, SHARING_LEAF, branch_separator,
     is_single_large_value, leaf_below_merge_threshold, leaf_split_required, pack_leaf_ranges,
     retained_after_removals,
 };
@@ -123,6 +123,20 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         }
     }
 
+    // A builder for this tree's leaves, which keep once what their keys begin with when the keys
+    // compare as their bytes
+    fn leaf_builder<'p>(&self, capacity: usize) -> LeafBuilder<'p, 'b> {
+        let (page_allocator, allocated) = (self.page_allocator, self.allocated);
+        LeafBuilder::new(
+            page_allocator,
+            allocated,
+            capacity,
+            K::fixed_width(),
+            V::fixed_width(),
+        )
+        .sharing(K::compares_as_bytes())
+    }
+
     // Child `n` of the branch, checked against the checksum the branch holds for it
     fn get_child<T: Page>(&self, branch: &BranchAccessor<'_, T>, n: usize) -> Result<PageImpl> {
         self.page_allocator.get_checked_page(
@@ -186,13 +200,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 deleted_pairs,
             } => {
                 let accessor = LeafAccessor::new(&page, K::fixed_width(), V::fixed_width());
-                let mut builder = LeafBuilder::new(
-                    self.page_allocator,
-                    self.allocated,
-                    accessor.num_pairs() - deleted_pairs.len(),
-                    K::fixed_width(),
-                    V::fixed_width(),
-                );
+                let mut builder = self.leaf_builder(accessor.num_pairs() - deleted_pairs.len());
                 Self::push_all_except_deleted(&mut builder, &accessor, &deleted_pairs);
                 let page = builder.build()?;
                 assert_eq!(
@@ -440,13 +448,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         }
 
         let fill = |range: &Range<usize>| {
-            let mut builder = LeafBuilder::new(
-                self.page_allocator,
-                self.allocated,
-                range.len(),
-                fixed_key,
-                fixed_value,
-            );
+            let mut builder = self.leaf_builder(range.len());
             for (key, value) in &entries[range.clone()] {
                 builder.push(key, value);
             }
@@ -723,13 +725,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
             let value_bytes = V::as_bytes(value);
             let key_bytes = key_bytes.as_ref();
             let value_bytes = value_bytes.as_ref();
-            let mut builder = LeafBuilder::new(
-                self.page_allocator,
-                self.allocated,
-                1,
-                K::fixed_width(),
-                V::fixed_width(),
-            );
+            let mut builder = self.leaf_builder(1);
             builder.push(key_bytes, value_bytes);
             let page = builder.build()?;
 
@@ -756,19 +752,13 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
     ) -> Result<InsertionResult<'a, V>> {
         let node_mem = page.memory();
         Ok(match node_mem[0] {
-            LEAF => {
+            LEAF | SHARING_LEAF => {
                 let accessor = LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
                 let (position, found) = accessor.position::<K>(key);
 
                 // Fast-path to avoid re-building and splitting pages with a single large value
                 if !found && is_single_large_value(&accessor, self.page_allocator.get_page_size()) {
-                    let mut builder = LeafBuilder::new(
-                        self.page_allocator,
-                        self.allocated,
-                        1,
-                        K::fixed_width(),
-                        V::fixed_width(),
-                    );
+                    let mut builder = self.leaf_builder(1);
                     builder.push(key, value);
                     let new_page = builder.build()?;
                     let new_page_number = new_page.get_page_number();
@@ -804,7 +794,9 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                     };
                 }
 
-                // Fast-path for uncommitted pages, that can be modified in-place
+                // Fast-path for uncommitted pages, that can be modified in-place, keeping what the
+                // page keeps once
+                let stored_key = key.strip_prefix(accessor.prefix());
                 let has_inplace_space = || -> bool {
                     if found {
                         LeafMutator::sufficient_replace_inplace_space(
@@ -820,12 +812,15 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                             position,
                             K::fixed_width(),
                             V::fixed_width(),
-                            key,
+                            stored_key.unwrap(),
                             value,
                         )
                     }
                 };
-                if self.page_allocator.uncommitted(page.get_page_number()) && has_inplace_space() {
+                if self.page_allocator.uncommitted(page.get_page_number())
+                    && (found || stored_key.is_some())
+                    && has_inplace_space()
+                {
                     let page_number = page.get_page_number();
                     let existing_value = if found {
                         // An insert that discards the old value takes no copy of it
@@ -845,7 +840,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                     if found {
                         mutator.replace(position, value);
                     } else {
-                        mutator.insert(position, key, value);
+                        mutator.insert(position, stored_key.unwrap(), value);
                     }
                     let new_page_accessor =
                         LeafAccessor::new(page_mut.memory(), K::fixed_width(), V::fixed_width());
@@ -905,15 +900,9 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                         self.page_allocator.get_page_size(),
                     )
                 {
-                    let split_key =
-                        branch_separator::<K>(accessor.last_entry().key(), key).into_owned();
-                    let mut builder = LeafBuilder::new(
-                        self.page_allocator,
-                        self.allocated,
-                        1,
-                        K::fixed_width(),
-                        V::fixed_width(),
-                    );
+                    let last = accessor.last_entry().whole_key();
+                    let split_key = branch_separator::<K>(&last, key).into_owned();
+                    let mut builder = self.leaf_builder(1);
                     builder.push(key, value);
                     let new_page = builder.build()?;
                     let new_page_number = new_page.get_page_number();
@@ -930,20 +919,14 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                     });
                 }
 
-                let mut builder = LeafBuilder::new(
-                    self.page_allocator,
-                    self.allocated,
-                    accessor.num_pairs() + 1,
-                    K::fixed_width(),
-                    V::fixed_width(),
-                );
+                let mut builder = self.leaf_builder(accessor.num_pairs() + 1);
                 for i in 0..accessor.num_pairs() {
                     if i == position {
                         builder.push(key, value);
                     }
                     if !found || i != position {
                         let entry = accessor.entry(i).unwrap();
-                        builder.push(entry.key(), entry.value());
+                        builder.push_parts(entry.key_parts(), entry.value());
                     }
                 }
                 if accessor.num_pairs() == position {
@@ -1208,7 +1191,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
 
         let node_mem = page.memory();
         match node_mem[0] {
-            LEAF => {
+            LEAF | SHARING_LEAF => {
                 let accessor = LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
                 let (position, found) = accessor.position::<K>(key);
                 assert!(found);
@@ -1260,7 +1243,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 // The returned value guard owns the mutable page and removes the entry on drop,
                 // so we can't hand the key back as a borrow into the same page. Copy it instead.
                 Some(AccessGuard::with_owned_value(
-                    accessor.entry(position).unwrap().key().to_vec(),
+                    accessor.entry(position).unwrap().whole_key().into_owned(),
                 ))
             } else {
                 None
@@ -1291,18 +1274,26 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 &[position],
             )?),
         };
-        let (key_range, value_range) = accessor.entry_ranges(position).unwrap();
+        let (_, value_range) = accessor.entry_ranges(position).unwrap();
         let (key_guard, value_guard) = if uncommitted {
             let page_number = page.get_page_number();
             let arc = page.to_arc();
+            let key_guard = want_key.then(|| {
+                accessor.key_guard(position, |range| {
+                    AccessGuard::with_arc_page(arc.clone(), range)
+                })
+            });
             drop(page);
             self.page_allocator.free(page_number, self.allocated);
-            let key_guard = want_key.then(|| AccessGuard::with_arc_page(arc.clone(), key_range));
             (key_guard, AccessGuard::with_arc_page(arc, value_range))
         } else {
             // Won't be freed until the end of the transaction, so returning the page
             // in the AccessGuard below is still safe
-            let key_guard = want_key.then(|| AccessGuard::with_page(page.clone(), key_range));
+            let key_guard = want_key.then(|| {
+                accessor.key_guard(position, |range| {
+                    AccessGuard::with_page(page.clone(), range)
+                })
+            });
             self.freed.push(page.get_page_number());
             (key_guard, AccessGuard::with_page(page, value_range))
         };
@@ -1401,13 +1392,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         retained_pairs: usize,
         indexes: &[usize],
     ) -> Result<PageNumber> {
-        let mut builder = LeafBuilder::new(
-            self.page_allocator,
-            self.allocated,
-            retained_pairs,
-            K::fixed_width(),
-            V::fixed_width(),
-        );
+        let mut builder = self.leaf_builder(retained_pairs);
         builder.push_all_except_indexes(accessor, indexes);
         let new_page = builder.build()?;
         Ok(new_page.get_page_number())
@@ -1584,13 +1569,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 // Don't try to merge or rebalance, if the sibling contains a single large value
                 if is_single_large_value(&merge_with_accessor, self.page_allocator.get_page_size())
                 {
-                    let mut child_builder = LeafBuilder::new(
-                        self.page_allocator,
-                        self.allocated,
-                        retained_pairs,
-                        K::fixed_width(),
-                        V::fixed_width(),
-                    );
+                    let mut child_builder = self.leaf_builder(retained_pairs);
                     Self::push_all_except_deleted(
                         &mut child_builder,
                         &partial_child_accessor,
@@ -1821,7 +1800,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
     ) -> Result<(DeletionResult, Option<AccessGuard<'a, V>>)> {
         let node_mem = page.memory();
         match node_mem[0] {
-            LEAF => self.delete_leaf_helper(page, key, allow_in_place),
+            LEAF | SHARING_LEAF => self.delete_leaf_helper(page, key, allow_in_place),
             BRANCH => self.delete_branch_helper(page, key, allow_in_place),
             _ => unreachable!(),
         }
