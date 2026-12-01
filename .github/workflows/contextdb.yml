@@ -1,0 +1,54 @@
+name: contextdb
+
+on:
+  pull_request:
+    branches:
+      - "contextdb-*"
+  push:
+    branches:
+      - "contextdb-*"
+    tags:
+      - "contextdb-redb-*"
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      # The whole history, so that the checks can read the base tag
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      # rustup installs the toolchain named in rust-toolchain
+      - name: Install Rust
+        run: |
+          rustup component add rustfmt clippy
+          rustup target add thumbv7em-none-eabihf
+
+      - name: No file of the base is missing
+        run: sh contextdb/check-base-files.sh
+
+      - name: Added lines stay under the written numbers
+        run: python3 -B contextdb/check-line-count.py
+
+      - name: A change to the files that define the bytes on disk is recorded
+        run: sh contextdb/check-layout-files.sh
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --release -- -D warnings
+
+      - name: Tests
+        run: cargo test --no-fail-fast
+
+      - name: Compaction allowance test (release build)
+        run: cargo test --release --test contextdb_compaction_steps committed_pages_read_and_release_within_their_allowance -- --exact
+
+      - name: Compile (`no_std`, `thumbv7em-none-eabihf`)
+        run: |
+          cargo check -p contextdb-redb --target thumbv7em-none-eabihf --no-default-features
+          cargo check -p contextdb-redb --target thumbv7em-none-eabihf --no-default-features --features logging

@@ -1,3 +1,10 @@
+# contextdb-redb - Changelog
+
+## 1.0.0+redb.5.0.0
+
+Base: redb 5.0.0 (tag `v5.0.0`).
+
+Changes, each described in the README section of the same name:
 # redb - Changelog
 
 ## 5.0.0 - 2026-11-18

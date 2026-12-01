@@ -17,6 +17,7 @@ rand_distr = "0.6"
 
 [dependencies.redb]
 path = ".."
+package = "contextdb-redb"
 
 # Prevent this from interfering with workspaces
 [workspace]

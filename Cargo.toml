@@ -1,8 +1,8 @@
 [package]
-name = "redb"
-description = "Rust Embedded DataBase"
+name = "contextdb-redb"
+description = "contextdb's storage library, a fork of the redb embedded key-value store."
 readme = "README.md"
-version = "5.0.0"
+version = "1.0.0+redb.5.0.0"
 # Development and CI files. maturin builds the redb-python sdist from this same file list, so
 # they are left out of both packages
 exclude = [
@@ -16,17 +16,17 @@ exclude = [
     "CLAUDE.md",
     "Containerfile.sandbox",
     "Dockerfile.bench",
-    "clippy.toml",
     "deny.toml",
     "justfile",
-    "rustfmt.toml",
+    # its derive crate is a path dependency, which a packaged crate does not carry
+    "examples/derive_value_impl.rs",
     "scripts/",
 ]
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-homepage.workspace = true
-repository.workspace = true
+homepage = "https://github.com/context-graph-ai/redb"
+repository = "https://github.com/context-graph-ai/redb"
 authors.workspace = true
 
 [workspace]
@@ -58,8 +58,13 @@ rand = "0.10.1"
 tempfile = "3.5.0"
 # for backwards compatibility testing - pin at 2.6.0
 redb2_6 = { version = "=2.6.0", package = "redb" }
+# files written by the redb release this library is built on
+redb5 = { version = "=5.0.0", package = "redb" }
 uuid = { version= "1.17.0", features = ["v4"] }
 redb-derive = { path = "./crates/redb-derive" }
+
+[lib]
+name = "redb"
 
 [features]
 default = ["std"]

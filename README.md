@@ -1,3 +1,58 @@
+# contextdb-redb
+
+This is `contextdb-redb 1.0.0+redb.5.0.0`. The crate is a part of contextdb and not a library for
+others to depend on.
+
+redb 5.0.0 with changes for contextdb. Upstream version: [redb](https://github.com/cberner/redb)
+5.0.0 (tag `v5.0.0`). The package is named `contextdb-redb`; the library is still named `redb`, and
+programs import it as `redb`.
+
+A database that asks for none of this fork's options behaves as upstream 5.0.0 does, apart from the
+changes marked always on. Each change below says whether it is always on or switched on by an option
+or a call. Files written by redb 2.6 and by upstream open as they were written (see "Files from
+other builds").
+
+## What a program gets
+
+Bytes 3840 to 4095 of page 0 are contextdb's. The header ends at byte 320 and the first region starts
+at the page size, 4096 by default; this fork never writes or reads the bytes between, and contextdb
+keeps its store format lines there.
+
+## Staying current with upstream
+
+The base is upstream's tag `v5.0.0`. Most changes are behind one of the builder's options or a
+call, and a database that sets none behaves as upstream does, except for the changes this page marks
+as always on. contextdb names this crate by this repository's address and an exact commit, and once
+the crate is published by its exact version; no copy of it lives in the contextdb repository.
+
+How the fork is kept on a moving upstream:
+
+- Fork code goes in the fork's own files and functions. Five files are the fork's alone
+  (`newest_commit.rs`, `commit_pages.rs`, `sweep.rs`, `btree_cursor/lent_range.rs`,
+  `btree_mutator/leaf_delete.rs`). Most other added lines are whole functions or types the fork
+  adds to upstream's files.
+- Inside upstream's own functions the fork keeps as few lines as it can, since those are the lines
+  a merge of a new upstream release meets. Each belongs to a change upstream could take; if it did,
+  those lines would go. The changes with lines there are: pages checked when read; fuller leaves
+  that share key bytes; a refused growth that does not end the handle; growth in small steps;
+  compaction in bounded steps; fast open after a kill; the builder options these read; reading
+  beside a writer, `peek_table` and `insert_discard`.
+
+The lines added under `src`, and of those the lines inside upstream's own functions, may not pass
+the two numbers in `contextdb/line-limits`; `contextdb/check-line-count.py` counts them and fails
+when either does. An added line is counted inside an upstream function when the innermost `fn` that
+holds it in the fork's file, found by matching braces, is one `v5.0.0` has.
+
+The set of pages a write transaction has taken since its last commit is one shard, where upstream
+has 64, so that a commit drains one set. The shard type and its lookup stay, so the count is one
+constant (`UNCOMMITTED_SHARDS`).
+
+---
+
+## Upstream's README
+
+Everything below is upstream's own text, unchanged.
+
 # redb
 
 ![CI](https://github.com/cberner/redb/actions/workflows/ci.yml/badge.svg)

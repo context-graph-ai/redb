@@ -11,5 +11,5 @@ repository.workspace = true
 authors.workspace = true
 
 [dev-dependencies]
-renamed_redb = { package = "redb", path = "../.." }
+renamed_redb = { package = "contextdb-redb", path = "../.." }
 redb-derive = { path = "../redb-derive" }

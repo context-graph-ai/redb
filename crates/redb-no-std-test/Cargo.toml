@@ -8,7 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
-redb = { path = "../..", default-features = false }
+redb = { package = "contextdb-redb", path = "../..", default-features = false }
 redb-derive = { path = "../redb-derive" }
 
 [profile.dev]
