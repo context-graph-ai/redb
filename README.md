@@ -14,6 +14,10 @@ other builds").
 
 ## What a program gets
 
+- The file grows in small steps. This is always on. Once its usable bytes pass 1 MiB, the file grows
+  by a sixteenth of them, and never by less than twice the allocation that needed the room. Upstream
+  doubles the file while it has one region, and adds a whole region at a time after that. A file
+  under 1 MiB still doubles, and a region is still filled before the next one is started.
 Bytes 3840 to 4095 of page 0 are contextdb's. The header ends at byte 320 and the first region starts
 at the page size, 4096 by default; this fork never writes or reads the bytes between, and contextdb
 keeps its store format lines there.
