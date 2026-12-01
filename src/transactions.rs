@@ -2700,6 +2700,20 @@ impl ReadTransaction {
         })
     }
 
+    /// The id of the commit this transaction reads. Ids rise with every commit of a file, and
+    /// two transactions that read the same commit give the same id.
+    pub fn commit_id(&self) -> u64 {
+        self.tree.transaction_guard().id().raw_id()
+    }
+
+    /// Bytes of the root page that opening this table keeps, read from its header alone.
+    pub fn root_bytes(&self, table: impl TableHandle) -> Result<u64, TableError> {
+        let (name, page) = (table.name(), self.mem.get_page_size() as u64);
+        let header = self.tree.get_table_untyped(name, TableType::Normal)?;
+        let root = header.and_then(|header| header.private_get_root());
+        Ok(root.map_or(0, |root| page << root.root.page_order))
+    }
+
     /// Open the given table
     pub fn open_table<K: Key + 'static, V: Value + 'static>(
         &self,

@@ -331,7 +331,7 @@ impl InternalTableDefinition {
         Ok(Some(root))
     }
 
-    fn private_get_root(&self) -> Option<BtreeHeader> {
+    pub(crate) fn private_get_root(&self) -> Option<BtreeHeader> {
         match self {
             InternalTableDefinition::Normal { table_root, .. }
             | InternalTableDefinition::Multimap { table_root, .. } => *table_root,

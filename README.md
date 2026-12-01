@@ -16,6 +16,9 @@ other builds").
 
 - Damage to a page is reported as damage, not trusted.
 - A size limit refuses the one write that needs room while the store carries on.
+- A program can read a table's size, a write transaction's own uncommitted tables, and a range of
+  keys without copying more than it needs.
+
 ## Refusing growth, and failed reads
 
 Promise: a size limit refuses one write and the store carries on.
@@ -84,6 +87,16 @@ Promise: damage is reported as damage.
 Switched on by: `set_verify_on_read(true)`. It defaults to `false`, and then reads are as upstream's.
 It applies to `open_beside_writer_with_backend` and to read-only opens as well as to writing opens.
 It is an opt-in option on the builder and changes nothing for a program that does not call it.
+
+## Reading and writing without copying
+
+Promise: a program does not pay for bytes it does not use.
+
+- `Table::insert_discard` is new. It inserts as `insert` does, without returning or copying the
+  old value.
+- `ReadTransaction::root_bytes(table)` is new. It returns the size in bytes of the root page of a
+  table, read from the table's header alone; a table with no root gives 0.
+These are plain additions. A program that does not call them gets what upstream gives.
 
 Bytes 3840 to 4095 of page 0 are contextdb's. The header ends at byte 320 and the first region starts
 at the page size, 4096 by default; this fork never writes or reads the bytes between, and contextdb

@@ -95,6 +95,7 @@ struct InsertionResult<'a, V: Value + 'static> {
 
 pub(crate) struct MutateHelper<'a, 'b, K: Key, V: Value> {
     root: &'b mut Option<BtreeHeader>,
+    pub(crate) keep_old: bool,
     page_allocator: &'b PageAllocator,
     freed: &'b mut Vec<PageNumber>,
     allocated: &'b Arc<PageTracker>,
@@ -112,6 +113,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
     ) -> Self {
         Self {
             root,
+            keep_old: true,
             page_allocator,
             freed,
             allocated,
@@ -826,7 +828,12 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 if self.page_allocator.uncommitted(page.get_page_number()) && has_inplace_space() {
                     let page_number = page.get_page_number();
                     let existing_value = if found {
-                        let copied_value = accessor.entry(position).unwrap().value().to_vec();
+                        // An insert that discards the old value takes no copy of it
+                        let copied_value = if self.keep_old {
+                            accessor.entry(position).unwrap().value().to_vec()
+                        } else {
+                            Vec::new()
+                        };
                         Some(AccessGuard::with_owned_value(copied_value))
                     } else {
                         None

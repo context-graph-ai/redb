@@ -361,6 +361,7 @@ fn merge_freed_pages(freed_pages: &Mutex<Vec<PageNumber>>, freed: &mut Vec<PageN
 }
 
 pub(crate) struct BtreeMut<K: Key + 'static, V: Value + 'static> {
+    pub(crate) keep_old: bool,
     page_allocator: PageAllocator,
     transaction_guard: Arc<TransactionGuard>,
     root: Option<BtreeHeader>,
@@ -383,6 +384,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
         allocated_pages: Arc<PageTracker>,
     ) -> Self {
         Self {
+            keep_old: true,
             page_allocator,
             transaction_guard: guard,
             root,
@@ -470,6 +472,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
             &mut self.local_freed,
             &self.allocated_pages,
         );
+        operation.keep_old = self.keep_old;
         let result = operation.insert(key, value);
         merge_freed_pages(&self.freed_pages, &mut self.local_freed);
         let (old_value, _) = result?;
@@ -906,6 +909,7 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> BtreeMut<K, V> {
             &mut self.local_freed,
             &self.allocated_pages,
         );
+        operation.keep_old = false;
         let result = operation.insert(key, &V::from_bytes(&value));
         merge_freed_pages(&self.freed_pages, &mut self.local_freed);
         let (_, guard) = result?;
