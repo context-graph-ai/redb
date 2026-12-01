@@ -1097,7 +1097,7 @@ impl Database {
         // if the durable state it replaces turns out to be corrupt, in which case we recover from
         // the live state and report not-clean.
         let mut rolling_back_non_durable = false;
-        if self.mem.pending_non_durable_commit() {
+        if self.mem.pending_non_durable_commit()? {
             // Verify from disk, not the page cache, so external modification is detected.
             self.mem.clear_read_cache();
             // Don't promote over a truncated or extended file -- the committed layout would be
@@ -1331,7 +1331,14 @@ impl Database {
         if self.transaction_tracker.any_savepoint_exists() {
             return Err(CompactionError::EphemeralSavepointExists);
         }
-        if self.transaction_tracker.any_user_read_reference_exists() {
+        // A held commit is read by a reader this handle cannot see
+        if self.transaction_tracker.any_user_read_reference_exists()
+            || self
+                .mem
+                .held_commits
+                .as_ref()
+                .is_some_and(|held| held().is_some())
+        {
             return Err(CompactionError::TransactionInProgress);
         }
         if self.transaction_tracker.write_transaction_live() {
@@ -1399,7 +1406,11 @@ impl Database {
                 .begin_write_with(writer_lock.as_ref(), header_lock.as_ref())
                 .map_err(|e| e.into_storage_error())?;
             txn.skip_allocator_state_record();
-            if txn.compact_pages()? {
+            let moved = txn.relocate_highest_pages();
+            // No room left to move a page to ends the compaction
+            if moved.as_ref().is_err_and(refused_for_room) {
+                txn.abort()?;
+            } else if moved? {
                 progress = true;
                 txn.commit_with(header_lock.as_ref())
                     .map_err(|e| e.into_storage_error())?;
@@ -1475,6 +1486,8 @@ impl Database {
         writer_lock: Option<&Arc<WriterLock>>,
         header_lock: Option<&HeaderGuard<'_>>,
     ) -> Result {
+        // Pages a sweep after a kill has yet to find free count as taken, and would never drain
+        self.mem.recovery_step(usize::MAX)?;
         // Preserve compact()'s empty durable commit, which also publishes pending
         // non-durable roots before checking for pending frees.
         let mut force_commit = true;
@@ -2249,7 +2262,11 @@ fn close_database(
     // Not after a latched I/O failure, nor with nothing to write, decided ahead of the lock
     let writing = !crate::panicking()
         && result.is_ok()
-        && (!promote_only || mem.pending_non_durable_commit());
+        && (!promote_only
+            || mem.pending_non_durable_commit().unwrap_or_else(|error| {
+                result = Err(error);
+                false
+            }));
     // One hold across the allocator state's commit and the shutdown header: a commit another
     // process made between them would be overwritten by the header. Without the hold, neither
     // is written: the commit would take one of its own and release it, and the header would

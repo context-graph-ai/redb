@@ -182,6 +182,35 @@ impl BuddyAllocator {
         None
     }
 
+    /// `TransactionalMemory::run_under` in this region, for a block of `order` at page `end`: the
+    /// run's first page and its free blocks.
+    pub(crate) fn nearest_run(&self, order: u8, end: u32) -> Option<(u32, Vec<(u32, u8)>)> {
+        let (size, mut best, free_pages) = (1u32 << order, None, self.count_free_pages());
+        let mut page = end.saturating_sub(size.max(256)) / size * size;
+        for start in (page / size..self.len() / size).map(|i| i * size) {
+            if start + size > end {
+                break;
+            }
+            // A run inside a free block already counted is wholly free
+            if page > start {
+                continue;
+            }
+            let (mut free, mut blocks) = (0, Vec::new());
+            while page < start + size {
+                let Some(order) = self.find_free_order(page) else {
+                    page += 1;
+                    continue;
+                };
+                blocks.push((page >> order, order));
+                (free, page) = (free + (1 << order), page + (1 << order));
+            }
+            if free < size && free > 0 && size - free <= free_pages - free {
+                best = Some((start, blocks));
+            }
+        }
+        best
+    }
+
     pub(crate) fn trailing_free_pages(&self) -> u32 {
         let mut free_pages = 0;
         let mut next_page = self.len() - 1;

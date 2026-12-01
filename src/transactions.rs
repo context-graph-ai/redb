@@ -51,6 +51,9 @@ const RELEASE_BATCH: usize = 400;
 // The system freed-page entry of a commit's list, whose pages a release files with its own
 pub(crate) const CHAIN_PAGINATION: u64 = 1 << 63;
 const MAX_RELEASE_PAGES: usize = 131_072;
+// The place a compaction pass goes on from, after a byte saying whether its walk moved a page
+const COMPACTION_TABLE: SystemTableDefinition<(), &[u8]> =
+    SystemTableDefinition::new("compaction_position");
 // The pages that a pass of maximum compaction replaces before it commits. Small in unit tests, so
 // that they cover a compaction spread over many passes
 const MAX_PAGES_PER_PACK: usize = if cfg!(test) {
@@ -1040,6 +1043,12 @@ pub struct WriteTransaction {
 }
 
 impl WriteTransaction {
+    /// The most memory a commit holds for the freed-page lists it reads, writes and releases.
+    pub const DRAIN_BYTES: usize = size_of::<PageNumber>()
+        * (400 + 4096 + 3 * (4096usize + 64).next_power_of_two())
+        + 2
+        + 400 * PageNumber::serialized_size();
+
     pub(crate) fn new(
         guard: TransactionGuard,
         transaction_tracker: Arc<TransactionTracker>,
@@ -1085,7 +1094,11 @@ impl WriteTransaction {
                 PostCommitFree::Enabled
             },
             restored_transaction: None,
-            shrink_policy: ShrinkPolicy::Default,
+            shrink_policy: if mem.manual_compaction {
+                ShrinkPolicy::Never
+            } else {
+                ShrinkPolicy::Default
+            },
             savepoint_state: Mutex::new(SavepointTransactionState::default()),
             prepared: None,
             released: Vec::new(),
@@ -1883,6 +1896,15 @@ impl WriteTransaction {
             }
             InternalDurability::Immediate => {
                 self.durable_commit(header_lock)?;
+                // The low mark: the free pages at the start less the most taken at once
+                let peak = self.page_allocator().count_uncommitted_pages().1 as u64;
+                let grew = self.mem.get_layout().len() > self.initial_layout.len();
+                let mark = self
+                    .begun_free
+                    .filter(|_| !grew)
+                    .map(|f| f.saturating_sub(peak));
+                let freed = self.flushed.lock().unwrap().1;
+                self.mem.compaction.lock().unwrap().last_commit = (freed, mark);
             }
         }
 
@@ -1904,6 +1926,8 @@ impl WriteTransaction {
                 .unwrap()
                 .is_empty()
         );
+        let mut m = self.mem.compaction.lock().unwrap();
+        m.committed = m.walk;
 
         #[cfg(feature = "logging")]
         debug!(
@@ -2116,6 +2140,8 @@ impl WriteTransaction {
         for page in mem::take(&mut self.released) {
             self.mem.mark_page_allocated(page)?;
         }
+        let mut m = self.mem.compaction.lock().unwrap();
+        (m.position.0, m.walk) = (false, m.committed);
         #[cfg(feature = "logging")]
         debug!("Finished abort of transaction id={:?}", self.transaction_id);
         Ok(())
@@ -2262,6 +2288,9 @@ impl WriteTransaction {
             usize::MAX
         };
         let allowance = allowance.saturating_sub(self.released.len());
+        if self.mem.manual_compaction {
+            return self.release(free_until_transaction, allowance);
+        }
         self.process_freed_pages(free_until_transaction, allowance)
     }
 
@@ -2477,17 +2506,26 @@ impl WriteTransaction {
 
     // Relocate pages to lower number regions/pages
     // Returns true if a page(s) was moved
-    pub(crate) fn compact_pages(&mut self) -> Result<bool> {
+    pub(crate) fn relocate_highest_pages(&mut self) -> Result<bool> {
         let mut progress = false;
 
         // Find the 1M highest pages
-        let mut highest_pages = BTreeMap::new();
+        let (mut highest_pages, mut visited) =
+            (BTreeMap::new(), [BTreeMap::new(), BTreeMap::new()]);
         let mut tables = self.tables.lock().unwrap();
         let table_tree = &mut tables.table_tree;
-        table_tree.highest_index_pages(MAX_PAGES_PER_COMPACTION, &mut highest_pages)?;
+        table_tree.highest_index_pages(
+            MAX_PAGES_PER_COMPACTION,
+            &mut highest_pages,
+            &mut visited[0],
+        )?;
         let mut system_tables = self.system_tables.lock().unwrap();
         let system_table_tree = &mut system_tables.table_tree;
-        system_table_tree.highest_index_pages(MAX_PAGES_PER_COMPACTION, &mut highest_pages)?;
+        system_table_tree.highest_index_pages(
+            MAX_PAGES_PER_COMPACTION,
+            &mut highest_pages,
+            &mut visited[1],
+        )?;
 
         let page_allocator = table_tree.page_allocator().clone();
 
@@ -2532,8 +2570,9 @@ impl WriteTransaction {
             progress = true;
         }
 
-        table_tree.relocate_tables(&relocation_map)?;
-        system_table_tree.relocate_tables(&relocation_map)?;
+        let [user, system] = visited;
+        table_tree.relocate_tables(user, &relocation_map)?;
+        system_table_tree.relocate_tables(system, &relocation_map)?;
 
         Ok(progress)
     }
@@ -2559,6 +2598,437 @@ impl WriteTransaction {
         let oldest = self.oldest_reader(header_lock)?;
         Ok(oldest.map_or(self.transaction_id, |x| x.next()))
     }
+
+    /// Writes the freed-page list of the tables to the file before the commit, once it holds
+    /// [`RELEASE_PAGES`] pages, so the list is not held in memory. May be called while a table is
+    /// open. Abort the transaction on error.
+    pub fn flush_freed_pages(&self) -> Result {
+        let pages = {
+            let tables = self.tables.lock().unwrap();
+            let mut pages = tables.freed_pages.lock().unwrap();
+            if pages.len() < RELEASE_PAGES {
+                Vec::new()
+            } else {
+                mem::take(&mut *pages)
+            }
+        };
+        let id = self.transaction_id;
+        if !pages.is_empty() {
+            self.store_data_freed_pages_for(id, pages)?;
+        }
+        let mut system = self.system_tables.lock().unwrap();
+        let pages = system.system_freed_pages();
+        if pages.lock().unwrap().len() >= RELEASE_PAGES {
+            self.store_system_freed_pages(&mut system.table_tree, id, pages, None, &[])?;
+        }
+        Ok(())
+    }
+
+    /// Releases the freed pages no reader holds, within [`RELEASE_PAGES`], with the file held at
+    /// its length and trimmed by the commit, and runs all of the commit that can be refused for
+    /// room. Call it after the step's changes, with no change after it; on a refusal the
+    /// transaction aborts as any other, and the abort takes the released pages again.
+    pub fn prepare_compaction_commit(&mut self) -> Result<()> {
+        let _latch = PanicLatch(self.mem.clone());
+        self.shrink_policy = ShrinkPolicy::Maximum;
+        self.limit_file_growth();
+        self.release_freed_pages(RELEASE_PAGES)?;
+        self.prepare_commit(None)
+    }
+
+    // Holds the file at its length until the transaction ends, and takes the lowest pages
+    fn limit_file_growth(&mut self) {
+        if self.growth_limit.is_none() {
+            let mut limit = self.mem.file_size_limit.lock().unwrap();
+            self.growth_limit = Some(*limit);
+            *limit = (*limit).min(self.mem.get_layout().len());
+            self.page_allocator().set_lowest();
+            self.post_commit_free = PostCommitFree::Disabled;
+        }
+    }
+
+    /// The place of the pass under way, if one is, and whether its walk has moved a page yet,
+    /// recording `moved`; with no place, whether the last whole walk found nothing to move.
+    pub fn compaction_position(&self, moved: bool) -> Result<(Option<Vec<u8>>, bool)> {
+        let mut memory = self.mem.compaction.lock().unwrap();
+        let position = &mut memory.position;
+        if !position.0 {
+            // A rest is the record left empty, which has a table but no root
+            let listed = (self.system_tables.lock().unwrap().table_tree)
+                .get_table_untyped(COMPACTION_TABLE.name(), TableType::Normal)
+                .map_err(|e| e.into_storage_error_or_corrupted("Invalid compaction position"))?
+                .is_some();
+            let record = self.read_existing_system_table(COMPACTION_TABLE, |table| {
+                Ok(table.get(&())?.map(|value| value.value().to_vec()))
+            })?;
+            let record = record.flatten();
+            position.2 = listed && record.as_ref().is_none_or(|s| s.first() == Some(&1));
+            position.1 = record.map(|s| s.get(1..).unwrap_or_default().to_vec());
+            position.0 = true;
+        }
+        position.2 |= moved;
+        Ok((position.1.clone(), position.2))
+    }
+
+    // Stores the pass's place and whether its walk moved a page, or with none whether it rests
+    fn set_compaction_position(&self, position: Option<&[u8]>, moved: bool) -> Result<()> {
+        let mut m = self.mem.compaction.lock().unwrap();
+        m.position = (true, position.map(Vec::from), moved);
+        let mut tables = self.system_tables.lock().unwrap();
+        // A rest is the record left empty, taking no page; with neither, no record
+        if position.is_none() && !moved {
+            m.walk = [None; 3];
+            tables
+                .table_tree
+                .delete_table(COMPACTION_TABLE.name(), TableType::Normal)
+                .map_err(|e| e.into_storage_error_or_corrupted("Invalid compaction position"))?;
+            return Ok(());
+        }
+        let mut table = tables.open_system_table(COMPACTION_TABLE)?;
+        match position {
+            Some(position) => {
+                drop(table.insert((), [&[u8::from(moved)], position].concat().as_slice())?);
+            }
+            None => drop(table.remove(())?),
+        }
+        Ok(())
+    }
+
+    /// Allocator free, total, the last commit's freed pages, and whether the store rests: no
+    /// pass is under way and nothing waits for release
+    pub fn compaction_state(&self) -> Result<(u64, u64, u64, bool)> {
+        let free = self.mem.count_free_pages()?;
+        let freed = self.mem.compaction.lock().unwrap().last_commit.0;
+        let until = self.free_until(None)?;
+        let rests = self.compaction_position(false)? == (None, true) && !self.releasable(until)?;
+        Ok((free, free + self.mem.count_allocated_pages()?, freed, rests))
+    }
+
+    /// [`Self::compaction_state`] with the pages waiting for release that no reader holds, read
+    /// within `allowance` pages and counted up to the last commit's freed pages
+    pub fn compaction_space(&self, allowance: &mut usize) -> Result<(u64, u64, u64, u64, bool)> {
+        let (free, total, churn, rests) = self.compaction_state()?;
+        let until = self.free_until(None)?.raw_id();
+        let (width, threshold) = (TransactionIdWithPagination::fixed_width(), churn.max(1));
+        let mut eligible = 0;
+        let mut inspect =
+            |name: Option<&str>, path: &PagePath, read: &mut bool, page: Option<&[u8]>| {
+                if name.is_some_and(|n| n != DATA_FREED_TABLE.name()) {
+                    return Ok(false);
+                }
+                let Some(page) = page else {
+                    *read = true;
+                    let Some(left) = allowance.checked_sub(1 << path.page_number().page_order)
+                    else {
+                        return Ok(false);
+                    };
+                    *allowance = left;
+                    return Ok(true);
+                };
+                let leaf = LeafAccessor::new(page, width, PageList::fixed_width());
+                for entry in (0..leaf.num_pairs()).filter_map(|i| leaf.entry(i)) {
+                    let key = TransactionIdWithPagination::from_bytes(entry.key());
+                    if key.transaction_id >= until || eligible >= threshold {
+                        return Ok(false);
+                    }
+                    let pages = PageList::from_bytes(entry.value()).pages()?;
+                    eligible += pages.map(|p| 1u64 << p.page_order).sum::<u64>();
+                }
+                Ok(eligible < threshold)
+            };
+        let tables = self.system_tables.lock().unwrap();
+        let from = (Some(DATA_FREED_TABLE.name()), &[][..]);
+        tables
+            .table_tree
+            .visit_pages_from(from, &mut BTreeMap::new(), &mut inspect)?;
+        Ok((free, total, eligible, churn, rests))
+    }
+
+    /// The release mark: the last committed id and the oldest commit a reader holds, held
+    /// commits included, clamped to it; with no reader, the last committed id twice.
+    pub fn compaction_mark(&self) -> Result<(u64, u64)> {
+        let last = self.mem.get_last_committed_transaction_id()?.raw_id();
+        let oldest = self.oldest_reader(None)?;
+        Ok((last, oldest.map_or(last, |id| id.raw_id().min(last))))
+    }
+
+    /// Whether a live reader holds back freed pages: a freed-page record that would be released
+    /// were no reader live.
+    pub fn readers_hold_freed_pages(&self) -> Result<bool> {
+        let from = self.free_until(None)?.raw_id();
+        self.freed_in([from, from], [self.transaction_id.raw_id(); 2])
+    }
+
+    // Freed pages no reader holds wait for release, beyond the last commit's own system pages
+    fn releasable(&self, until: TransactionId) -> Result<bool> {
+        let until = until.raw_id();
+        let last = self.mem.get_last_committed_transaction_id()?.raw_id();
+        self.freed_in([0, 0], [until, until.min(last)])
+    }
+
+    // Whether the data or system freed-page records hold an entry from `from` until `to`
+    fn freed_in(&self, from: [u64; 2], to: [u64; 2]) -> Result<bool> {
+        let at = |transaction_id| TransactionIdWithPagination {
+            transaction_id,
+            pagination_id: 0,
+        };
+        for (definition, (from, to)) in [DATA_FREED_TABLE, SYSTEM_FREED_TABLE]
+            .into_iter()
+            .zip(from.into_iter().zip(to))
+        {
+            let found = self.read_existing_system_table(definition, |table| {
+                let first = table.range(&(at(from)..at(to)))?.next();
+                Ok(first.transpose()?.is_some())
+            })?;
+            if found == Some(true) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The low mark of the last commit: the free pages at its start less the most pages it had
+    /// taken and not committed at any moment; `None` when it lengthened the file.
+    pub fn last_commit_low_mark(&self) -> Result<Option<u64>> {
+        Ok(self.mem.compaction.lock().unwrap().last_commit.1)
+    }
+
+    /// One step of the pass that packs the file, from the place `from`. In tree order it moves
+    /// the pages at or past the packed length, each byte for byte to the lowest place wholly
+    /// below it, and passes by a page with no such place. One `allowance` is charged each page
+    /// read and each page written once, a moved block both where it was read and where it goes;
+    /// the first movable block moves whatever its size. A whole walk that moved nothing ends the
+    /// pass, unless it met a block with no place below and a clearable run: the next walk clears
+    /// it. The place to go on from, and whether the walk has moved a page, are stored in this
+    /// transaction and returned with what the step did. The pass also finishes when free pages
+    /// are fewer than `stop`; with `skip` above zero the step passes by the first `skip - 1`
+    /// pages that have a lower place for this attempt and takes the next alone. `selected` says,
+    /// also when the step fails, whether it had chosen a page to move.
+    pub fn compact_pages_choosing(
+        &mut self,
+        mut allowance: usize,
+        from: Option<&[u8]>,
+        stop: u64,
+        skip: usize,
+        selected: &mut bool,
+    ) -> Result<(CompactionStep, Option<Vec<u8>>)> {
+        let _latch = PanicLatch(self.mem.clone());
+        // Refused as `Database::compact` refuses: a moved page breaks the restore of a savepoint
+        let refused = if self.list_persistent_savepoints()?.next().is_some() {
+            Some(crate::CompactionError::PersistentSavepointExists)
+        } else if self.transaction_tracker.any_savepoint_exists() {
+            Some(crate::CompactionError::EphemeralSavepointExists)
+        } else {
+            None
+        };
+        if let Some(refused) = refused {
+            return Err(StorageError::Backend(Box::new(refused)));
+        }
+        let mut step = CompactionStep::default();
+        if self.mem.recovery_state()?.0.is_some() {
+            return Ok((step, from.map(Vec::from)));
+        }
+        self.limit_file_growth();
+        self.release_freed_pages(RELEASE_PAGES)?;
+        let walked = from.is_some() && self.compaction_position(false)?.1;
+        self.shrink_policy = ShrinkPolicy::Maximum;
+        let (free, cut) = (
+            self.mem.count_free_pages()?,
+            self.mem.count_allocated_pages()?,
+        );
+        // With no free page nothing has a place below it, so the store rests
+        if free == 0 || free < stop {
+            self.set_compaction_position(None, free == 0)?;
+            step.ended = true;
+            return Ok((step, None));
+        }
+        let mut pass = skip.saturating_sub(1);
+        // The phase is the namespace and whether a table name follows the path
+        let (phase, position, name) = from
+            .and_then(|b| {
+                let depth = usize::from(*b.get(1)?);
+                let (path, name) = b.get(2..)?.split_at_checked(4 * depth)?;
+                let path = path.chunks_exact(4);
+                let path: Vec<_> = path
+                    .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
+                    .collect();
+                Some((*b.first()?, path, core::str::from_utf8(name).ok()?)).filter(|v| v.0 < 4)
+            })
+            .unwrap_or_default();
+        let mem = self.mem.clone();
+        // Each step of a walk clearing a run holds the free blocks of the aligned run under its
+        // block until the step ends: the smaller pages in the run move below it, so it comes free
+        let [mut stuck, wanted, tried] = mem.compaction.lock().unwrap().walk;
+        let (run, mut held) = wanted.and_then(|b| mem.hold_run(b)).unwrap_or_default();
+        let (mut moving, mut above, mut copies) = (BTreeMap::new(), BTreeSet::new(), Vec::new());
+        let mut next = None;
+        let mut tables = self.tables.lock().unwrap();
+        let mut system_tables = self.system_tables.lock().unwrap();
+        let allocator = tables.table_tree.page_allocator().clone();
+        let mut visited = [BTreeMap::new(), BTreeMap::new()];
+        let mut from = ((phase % 2 == 1).then_some(name), position.as_slice());
+        let mut select =
+            |_: Option<&str>, path: &PagePath, read: &mut bool, page: Option<&[u8]>| {
+                if page.is_some() {
+                    return Ok(true);
+                }
+                let (number, address) = (path.page_number(), mem.page_place(path.page_number()));
+                let (order, size) = (number.page_order, 1usize << number.page_order);
+                if address >= cut || run.contains(&address) && wanted.is_some_and(|w| order < w.0) {
+                    let parents: Vec<_> = path
+                        .parents()
+                        .iter()
+                        .filter(|p| !above.contains(*p))
+                        .collect();
+                    // A block is read where it was and written where it goes
+                    let cost = 2 * size
+                        + parents
+                            .iter()
+                            .map(|p| 1usize << p.page_order)
+                            .sum::<usize>();
+                    if !moving.is_empty() && (skip > 0 || cost > allowance) {
+                        return Ok(false);
+                    }
+                    let copy = allocator.allocate_copy(number, true)?;
+                    // A look under a block with no place below, larger than any tried, is charged
+                    // one read: it takes one lock and searches at most the 256 pages under the
+                    // block and its own run, so a step's work is its allowance
+                    let block = Some((order, address));
+                    if copy.is_none() && address >= cut && order > 0 && block > tried {
+                        if allowance == 0 {
+                            return Ok(false);
+                        }
+                        (allowance, step.read) = (allowance - 1, step.read + 1);
+                        stuck = stuck.max(block.filter(|&b| mem.run_under(b).is_some()));
+                    }
+                    if let Some(copy) = copy {
+                        // The pages above it are copied too, within the file
+                        let mut taken = vec![(number, copy)];
+                        for parent in &parents {
+                            let Some(copy) = allocator.allocate_copy(**parent, false)? else {
+                                break;
+                            };
+                            taken.push((**parent, copy));
+                        }
+                        let room = taken.len() == parents.len() + 1;
+                        if room && pass == 0 {
+                            allowance = allowance.saturating_sub(cost);
+                            step.read += size as u64;
+                            above.extend(path.parents().iter().copied());
+                            moving.insert(number, copy);
+                            copies.extend(taken.drain(1..));
+                            *read = false;
+                            return Ok(true);
+                        }
+                        // Passed by: with no room above it, or for this attempt, as a later one takes it
+                        pass -= usize::from(room);
+                        for (_, at) in taken {
+                            allocator.free(at, &PageTracker::ignore());
+                        }
+                    }
+                }
+                // A page larger than one is a leaf, and a leaf that does not move is not read
+                *read &= order == 0;
+                if *read {
+                    if allowance == 0 {
+                        return Ok(false);
+                    }
+                    allowance -= 1;
+                    step.read += 1;
+                }
+                Ok(true)
+            };
+        for namespace in phase / 2..2 {
+            let tree = [&tables.table_tree, &system_tables.table_tree][usize::from(namespace)];
+            let stopped =
+                tree.visit_pages_from(from, &mut visited[usize::from(namespace)], &mut select);
+            let stopped = stopped.inspect_err(|_| mem.give_back(mem::take(&mut held)))?;
+            if let Some((name, path)) = stopped {
+                let mut bytes = vec![
+                    namespace * 2 + u8::from(name.is_some()),
+                    u8::try_from(path.len()).unwrap(),
+                ];
+                bytes.extend(path.iter().flat_map(|v| v.to_le_bytes()));
+                bytes.extend(name.unwrap_or_default().as_bytes());
+                next = Some(bytes);
+                break;
+            }
+            from = (None, &[]);
+        }
+        mem.give_back(held);
+        *selected = !moving.is_empty();
+        let mut relocation_map = PageNumberHashMap::default();
+        for (number, copy) in moving {
+            step.moved += 1 << number.page_order;
+            relocation_map.insert(number, copy);
+        }
+        // A page above one move that moves itself keeps its own copy
+        for (parent, copy) in copies {
+            if *relocation_map.entry(parent).or_insert(copy) != copy {
+                allocator.free(copy, &PageTracker::ignore());
+            }
+        }
+        step.written = relocation_map.keys().map(|p| 1 << p.page_order).sum();
+        if !relocation_map.is_empty() {
+            let [user, system] = visited;
+            tables.table_tree.relocate_tables(user, &relocation_map)?;
+            system_tables
+                .table_tree
+                .relocate_tables(system, &relocation_map)?;
+        }
+        drop((tables, system_tables));
+        // At a walk's end: one that moved a page, or saw a release open a lower place, is followed
+        // by another; a whole clearing walk that moved none marks its block tried and ends the
+        // pass; a block larger than any tried earns one walk clearing its run; else the pass ends
+        let moved = walked || step.moved > 0;
+        let (walk, again) = match (next.is_some(), moved, wanted, stuck) {
+            (true, ..) => ([stuck, wanted, tried], false),
+            (false, true, ..) => ([None; 3], true),
+            (false, false, None, Some(b)) => ([None, Some(b), tried], true),
+            (false, false, held, _) => ([None, None, held.or(tried)], false),
+        };
+        mem.compaction.lock().unwrap().walk = walk;
+        let (next, moved) = match next {
+            Some(at) => (Some(at), moved),
+            None => (again.then(|| vec![0, 0]), !again),
+        };
+        step.ended = next.is_none();
+        self.set_compaction_position(next.as_deref(), moved)?;
+        Ok((step, next))
+    }
+
+    /// With a size limit set, releases within [`RELEASE_PAGES`] the pages earlier commits freed
+    /// that no reader holds, so this transaction's writes take them before the file must grow;
+    /// its commit releases the rest and an abort takes them again. Call it before writing.
+    pub fn release_freed(&mut self) -> Result {
+        if *self.mem.file_size_limit.lock().unwrap() != u64::MAX {
+            // A pending non-durable commit holds its durable commit as read, so none of the pages
+            // it freed is due. As a step's release does, this one restarts a pass under way that
+            // it opens a lower place for, which no later release would then see.
+            self.release_freed_pages(RELEASE_PAGES)?;
+            self.begun_free = (self.begun_free.is_some())
+                .then(|| self.mem.count_free_pages())
+                .transpose()?;
+        }
+        Ok(())
+    }
+
+    fn release_freed_pages(&mut self, allowance: usize) -> Result {
+        let until = self.free_until(None)?;
+        self.release(until, allowance.saturating_sub(self.released.len()))
+    }
+
+    // A release that can open a lower place ends a rest, and has a pass under way walk again
+    fn release(&mut self, until: TransactionId, allowance: usize) -> Result {
+        let opens = self.releasable(until)?;
+        self.process_freed_pages(until, allowance)?;
+        let (place, again) = self.compaction_position(false)?;
+        if opens && (place.is_some() || again) {
+            self.set_compaction_position(place.as_deref(), place.is_some())?;
+        }
+        Ok(())
+    }
+
     // NOTE: must be called before store_system_freed_pages() during commit, since this can create
     // more pages freed by the current transaction
     fn process_freed_pages(&mut self, free_until: TransactionId, mut allowance: usize) -> Result {

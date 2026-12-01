@@ -11,6 +11,8 @@ Changes, each described in the README section of the same name:
 - Reading and writing without copying
 - Smaller leaves
 - Fast open after a kill
+- Bounded compaction
+
 Bytes on disk: differ from redb 5.0.0; each difference carries a mark (README, "Files from other
 builds").
 

@@ -632,27 +632,35 @@ impl TableTreeMut {
         table_type: TableType,
     ) -> Result<bool, TableError> {
         if let Some(definition) = self.get_table_untyped(name, table_type)? {
-            // Collect all pages first, then free them. The walk reads each page to discover
-            // its children, so we must not invalidate any page before the walk completes.
-            let mut pages = vec![];
-            definition.visit_all_pages(self.page_allocator.resolver(), PageHint::None, |path| {
-                pages.push(path.page_number());
-                Ok(())
-            })?;
-
             // Free only after the fallible catalog removal: a still-reachable table's pages
             // must never sit in the freed queue of a committable transaction
             let found = self.tree.remove(&name)?.is_some();
             self.pending_table_updates.remove(name);
 
+            // The walk reads a leaf only to learn the leaves' depth, so a page it does not read
+            // is freed as it is reached, and one it reads once the walk is over. It reads checked,
+            // so a damaged child pointer fails against its parent instead of freeing a live page
+            let (allocator, allocated) = (&self.page_allocator, &self.allocated_pages);
             let mut freed_pages = self.freed_pages.lock().unwrap();
-            for page in pages {
-                if !self
-                    .page_allocator
-                    .free_if_uncommitted(page, &self.allocated_pages)
-                {
-                    freed_pages.push(page);
-                }
+            let mut read_pages = vec![];
+            let hint = PageHint::None;
+            let free =
+                |page, freed: &mut Vec<_>| allocator.conditional_free(page, allocated, freed);
+            definition.visit_pages_from(
+                allocator.resolver(),
+                hint,
+                (&[], true),
+                &mut |path, read, page| {
+                    match (page, *read) {
+                        (None, true) => read_pages.push(path.page_number()),
+                        (None, false) => free(path.page_number(), &mut freed_pages),
+                        _ => {}
+                    }
+                    Ok(true)
+                },
+            )?;
+            for page in read_pages {
+                free(page, &mut freed_pages);
             }
             drop(freed_pages);
 
@@ -695,65 +703,57 @@ impl TableTreeMut {
         }
     }
 
-    // Returns the paths to the n pages that are closest to the end of the database
-    // The return value is sorted, according to path.page_number()'s Ord
+    // The walk of `visit_tables_from` over this transaction's catalog and tables
+    pub(crate) fn visit_pages_from(
+        &self,
+        from: (Option<&str>, &[u32]),
+        tables: &mut BTreeMap<String, InternalTableDefinition>,
+        visitor: &mut CatalogVisitor<'_>,
+    ) -> Result<Option<(Option<String>, Vec<u32>)>> {
+        let walk = (
+            self.page_allocator.resolver(),
+            PageHint::None,
+            &self.pending_table_updates,
+        );
+        visit_tables_from(self.tree.get_root(), walk, from, tables, visitor)
+    }
+
+    // Returns the paths to the n pages that are closest to the end of the database, and puts
+    // every table in `tables`. The return value is sorted, according to path.page_number()'s Ord
     pub(crate) fn highest_index_pages(
         &self,
         n: usize,
         output: &mut BTreeMap<PageNumber, PagePath>,
+        tables: &mut BTreeMap<String, InternalTableDefinition>,
     ) -> Result {
-        for entry in self.tree.range::<RangeFull, &str>(&(..))? {
-            let entry = entry?;
-            let mut definition = entry.value();
-            if let Some((updated_root, updated_length, _)) =
-                self.pending_table_updates.get(entry.key())
-            {
-                definition.set_header(*updated_root, *updated_length);
-            }
-
-            definition.visit_all_pages(self.page_allocator.resolver(), PageHint::None, |path| {
+        self.visit_pages_from((None, &[]), tables, &mut |_, path, _, page| {
+            if page.is_none() {
                 output.insert(path.page_number(), path.clone());
                 while output.len() > n {
                     output.pop_first();
                 }
-                Ok(())
-            })?;
-        }
-
-        self.tree.visit_all_pages(|path| {
-            output.insert(path.page_number(), path.clone());
-            while output.len() > n {
-                output.pop_first();
             }
-            Ok(())
+            Ok(true)
         })?;
 
         Ok(())
     }
 
+    // Moves the pages of `tables` and of the catalog that `relocation_map` names
     pub(crate) fn relocate_tables(
         &mut self,
+        tables: BTreeMap<String, InternalTableDefinition>,
         relocation_map: &PageNumberHashMap<PageNumber>,
     ) -> Result {
-        for entry in self.tree.range::<RangeFull, &str>(&(..))? {
-            let entry = entry?;
-            let mut definition = entry.value();
-            if let Some((updated_root, updated_length, _)) =
-                self.pending_table_updates.get(entry.key())
-            {
-                definition.set_header(*updated_root, *updated_length);
-            }
-
+        for (name, mut definition) in tables {
             if let Some(new_root) = definition.relocate_tree(
                 self.page_allocator.clone(),
                 self.freed_pages.clone(),
                 relocation_map,
             )? {
                 // Relocated roots have already-finalized checksums
-                self.pending_table_updates.insert(
-                    entry.key().to_string(),
-                    (Some(new_root), definition.get_length(), false),
-                );
+                self.pending_table_updates
+                    .insert(name, (Some(new_root), definition.get_length(), false));
             }
         }
 

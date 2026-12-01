@@ -10,6 +10,7 @@
     clippy::needless_pass_by_value,
     clippy::redundant_closure_for_method_calls,
     clippy::similar_names,
+    clippy::struct_excessive_bools,
     clippy::too_many_lines,
     clippy::unnecessary_wraps,
     clippy::unreadable_literal
@@ -95,7 +96,9 @@ pub use table::{
     ReadOnlyTable, ReadOnlyUntypedTable, ReadableTable, ReadableTableMetadata, Table, TableStats,
     VacantEntry,
 };
-pub use transactions::{DatabaseStats, Durability, ReadTransaction, WriteTransaction};
+pub use transactions::{
+    CompactionStep, DatabaseStats, Durability, RELEASE_PAGES, ReadTransaction, WriteTransaction,
+};
 pub use tree_store::{AccessGuard, AccessGuardMut, AccessGuardMutInPlace, LentRange, Savepoint};
 pub use types::{Key, MutInPlaceValue, TypeName, Value};
 

@@ -18,6 +18,8 @@ other builds").
   process can follow a writer that is still running.
 - Damage to a page is reported as damage, not trusted.
 - A size limit refuses the one write that needs room while the store carries on.
+- With one option, compaction runs in bounded, resumable steps, and an ordinary commit neither trims
+  the file nor frees pages after publication.
 - With one option, an open after a kill proves the last commit from a list of the pages it took,
   instead of reading the whole file.
 - A program can read a table's size, a write transaction's own uncommitted tables, and a range of
@@ -119,6 +121,11 @@ between 1.068 and 1.092. The figures are for that store.
 - `WriteTransaction::reserve(pages)` is new. It allocates that many pages and frees them again
   within the same transaction, so later work in the transaction can reuse them and does not meet a
   refusal half way. Growth to make the room is subject to the size limit.
+- `WriteTransaction::release_freed()` is new. While a size limit is set, it gives the transaction
+  the pages earlier commits freed that no reader holds, up to `RELEASE_PAGES`, so a write that fits
+  in them is served instead of refused; without a limit it does nothing. Call it before writing.
+  The commit releases what is left, and an abort takes the pages back.
+
 Switched on by: the growth steps are always on. `admit_growth` takes effect only when a backend
 overrides it. Refusal takes effect only after `set_file_size_limit` is called with a limit. A write
 transaction that begins while a limit is set does not run the pass that frees pages after
@@ -290,6 +297,75 @@ proved. Damage below what an open reads is reported when the page is read only w
 Boundary: a commit that names no list syncs its pages before its header, one sync more than
 without this option. That is a commit that took more than 65,536 pages (the list's own pages
 counted), and a two-phase commit, such as the one a close writes to save the free-page map.
+
+## Bounded compaction
+
+Promise: a program can bring a file back to the size of its data in steps, each of which does a
+bounded amount of work and can be resumed, and a commit does not trim the file or free pages on its
+own meanwhile.
+
+- `Builder::set_manual_compaction(true)` is new. A commit then does not trim the file, does not run
+  the pass that frees pages after publication, and frees pages only at its own end. It releases the
+  pages freed by earlier commits, which no reader holds, within an allowance of about the pages it
+  took: at least `RELEASE_PAGES` (4,096) and at most 131,072, and at most 4,096 where the file is held
+  at its length (below), less what an earlier release in the same transaction already spent. The
+  rest waits for a later commit. The file is trimmed by a compaction step and by a clean close.
+  `RELEASE_PAGES` is a public constant. `WriteTransaction::DRAIN_BYTES` is the most memory a commit
+  holds for the freed-page lists it reads, writes and releases.
+- `WriteTransaction::compact_pages_choosing(allowance, from, stop, skip, selected)` is new. It is one step of the pass. First it
+  releases freed pages that no reader holds, up to `RELEASE_PAGES`. Then, in tree order, it moves
+  each page that lies at or past the length the data packs to into the lowest place wholly below
+  it, with the pages above it copied within the file, and passes by a page that has no such place.
+  One `allowance` is charged for each page read and each page written; the first movable block
+  moves whatever its size. It returns a `CompactionStep` (`read`,
+  `moved`, `written`, `ended`) and an opaque position to go on from. A block of several pages
+  with no free place wholly below it has the next whole walk hold the aligned run of its size
+  nearest under it, within the 256 pages under it, so the smaller pages in that run move out and
+  the block can follow; the run is held only inside each step. Each look for such a run is charged
+  to the allowance and counted in `read` as one page. A walk that holds a run and moves nothing
+  ends the pass, and so does a walk that moves nothing and meets no block it has not tried, so a
+  pass always ends. A block whose nearest clearable run lies further down stays where it is, so a
+  pass run straight after erasing much of a store can leave the file longer than the shortest it
+  could be. While the free-page sweep of an open after a kill is running, a step does
+  nothing. While a persistent or ephemeral savepoint exists, a step refuses, as `Database::compact`
+  does, with the same `CompactionError` carried in `StorageError::Backend`.
+- It also takes a number of free pages under
+  which the pass ends, and a retry count that passes by the first `skip - 1` candidates and takes
+  the next alone; `selected` says whether the step had chosen a page, also when it fails.
+- The step holds the file at its length: growth is limited to the file's length until the
+  transaction ends, then the limit is restored. `prepare_compaction_commit()` does the same, sets the
+  commit to trim fully, and releases freed pages up to `RELEASE_PAGES`; call it after the step's
+  changes. A growth the commit is then refused undoes the commit.
+- `compaction_position(moved)` returns the place of the pass under way, if any, and whether its
+  walk has moved a page. The place is kept in a system table.
+  `compaction_state()` returns the free pages, the total pages, the pages the last commit freed, and
+  whether the store rests: no pass is under way and nothing waits for release.
+  `compaction_space(&mut allowance)` adds the pages waiting for release that no reader holds,
+  counted up to the last commit's freed pages and read within the allowance.
+- `compaction_mark()` returns the last committed id and the oldest commit a reader holds, held
+  commits included, clamped to it. `readers_hold_freed_pages()` says whether a live reader holds back
+  freed pages that would otherwise be released. `last_commit_low_mark()` returns the free pages the
+  last commit began with, less the most pages it had taken and not committed at any moment; `None`
+  when the commit lengthened the file or manual compaction is off.
+- `WriteTransaction::flush_freed_pages()` writes the freed-page list of the tables to the file once
+  it holds `RELEASE_PAGES` pages, so the list is not held in memory. It may be called while a table
+  is open. Abort the transaction if it returns an error.
+- `Database::compact` returns `TransactionInProgress` while a read transaction of the handle exists,
+  and, when a held-commits callback is set, while the callback names a held commit. If a rebuild of
+  the free-page map after a kill is pending, it finishes that before it drains.
+
+Switched on by: `set_manual_compaction(true)`; it defaults to `false`. The compaction calls above
+work on any database, and `RELEASE_PAGES` bounds a step's release on every database. The bounded
+release of an ordinary commit applies with `set_manual_compaction` or `set_incremental_recovery`.
+
+Boundary: a panic caught inside a compaction step, or inside the first stage of a commit, leaves
+the handle refusing writes until the next open. After a panic that poisons the library's state, close
+returns an error and writes nothing, and the file is left for the next open to recover.
+
+Boundary: open only files that this library or upstream wrote. A crafted file whose branch pages
+share children, with valid checksums, can make one step of the rebuild after a kill slow without
+bound, and deleting a table on it frees a shared child twice. A failing disk does not produce such
+a file.
 
 ## Staying current with upstream
 

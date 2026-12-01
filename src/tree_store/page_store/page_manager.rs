@@ -291,6 +291,29 @@ impl PageAllocator {
         Ok(page)
     }
 
+    /// A place for a copy of `page` among the lowest free ones, when the size limit leaves one
+    /// and, with `below`, it lies wholly below `page`. The copy takes the page's type, by which
+    /// the cache ranks it, and the relocation writes the rest.
+    pub(crate) fn allocate_copy(
+        &self,
+        page: PageNumber,
+        below: bool,
+    ) -> Result<Option<PageNumber>> {
+        let size = self.get_page_size() << page.page_order;
+        let mut copy = match self.allocate_lowest(size, &PageTracker::ignore()) {
+            Err(error) if crate::db::refused_for_room(&error) => return Ok(None),
+            copy => copy?,
+        };
+        let number = copy.get_page_number();
+        if below && self.mem.page_address(number).end > self.mem.page_address(page).start {
+            drop(copy);
+            self.free(number, &PageTracker::ignore());
+            return Ok(None);
+        }
+        copy.memory_mut()[0] = self.get_page(page, PageHint::None)?.memory()[0];
+        Ok(Some(number))
+    }
+
     // The pages this transaction has taken and not committed, now and at the most
     pub(crate) fn count_uncommitted_pages(&self) -> (usize, usize) {
         let taken = &self.allocated_since_commit.taken;
@@ -765,6 +788,21 @@ fn open_writer_lock_for_mode(
     })))
 }
 
+// What compaction keeps between transactions
+#[derive(Default)]
+pub(crate) struct CompactionMemory {
+    // Whether the pass's place was read from the last commit; that place; and whether its walk
+    // has moved a page or, with no place, whether the store rests
+    pub(crate) position: (bool, Option<Vec<u8>>, bool),
+    // This walk's largest block (order, address) with no place below and a run under it that can
+    // clear; the block whose run this walk clears; the largest whose clearing walk moved nothing.
+    // `committed` is that as the last commit left it, which an abort goes back to
+    pub(crate) walk: [Option<(u8, u64)>; 3],
+    pub(crate) committed: [Option<(u8, u64)>; 3],
+    // The pages the last commit freed, and its low mark
+    pub(crate) last_commit: (u64, Option<u64>),
+}
+
 pub(crate) struct TransactionalMemory {
     unpersisted: Mutex<UnpersistedState>,
     // Shared, so that a `WriterLock` can outlive this and still release its range
@@ -802,6 +840,7 @@ pub(crate) struct TransactionalMemory {
     pub(crate) file_size_limit: Mutex<u64>,
     // Only compaction steps and the close trim the file
     pub(crate) manual_compaction: bool,
+    pub(crate) compaction: Mutex<CompactionMemory>,
     // Held for the duration of every header file lock. Ensures in-process threads do not overlap
     // acquiring the lock. Because it's an OFD lock on a single FD, only one may take it at a time.
     // TODO: This could probably be optimized, so that multiple threads can read at once, by making
@@ -1435,6 +1474,7 @@ impl TransactionalMemory {
             repair_superseded: Mutex::new(Vec::new()),
             file_size_limit: Mutex::new(u64::MAX),
             manual_compaction: false,
+            compaction: Mutex::default(),
             in_process_header_lock,
             scan_from: Mutex::new(0),
             writer_lock,
@@ -2359,8 +2399,8 @@ impl TransactionalMemory {
 
     // True when a non-durable commit has been made visible to readers but not yet flushed to the
     // durable primary slot.
-    pub(crate) fn pending_non_durable_commit(&self) -> bool {
-        self.state.lock().unwrap().read_from_secondary
+    pub(crate) fn pending_non_durable_commit(&self) -> Result<bool> {
+        Ok(self.state.lock().or_poisoned()?.read_from_secondary)
     }
 
     // True if the backing file is exactly the size the in-memory layout expects. redb only ever
@@ -2865,6 +2905,54 @@ impl TransactionalMemory {
 
     pub(crate) fn get_page_size(&self) -> usize {
         self.page_size.try_into().unwrap()
+    }
+
+    pub(crate) fn page_address(&self, page: PageNumber) -> Range<u64> {
+        let (size, header) = (self.page_size, self.region_header_with_padding_size);
+        page.address_range(size.into(), self.region_size, header, size)
+    }
+
+    // The place of `page` among all the pages of the file, regions of the full size before it
+    pub(crate) fn page_place(&self, page: PageNumber) -> u64 {
+        let state = self.state.lock().unwrap();
+        let region = u64::from(state.header.layout().full_region_layout().num_pages());
+        u64::from(page.region) * region + (u64::from(page.page_index) << page.page_order)
+    }
+
+    /// The aligned run of a block's order nearest under its place in its region, within the 256
+    /// pages under it, with some free pages and no more taken ones than free pages elsewhere: its
+    /// first place and free blocks, the last a commit's lowest places would fill again.
+    pub(crate) fn run_under(&self, (order, below): (u8, u64)) -> Option<(u64, Vec<PageNumber>)> {
+        let state = self.state.lock().unwrap();
+        let region_pages = u64::from(state.header.layout().full_region_layout().num_pages());
+        let region = u32::try_from(below / region_pages).unwrap();
+        let first = u64::from(region) * region_pages;
+        let end = u32::try_from(below - first).unwrap();
+        let (start, blocks) = state.get_region(region).nearest_run(order, end)?;
+        let blocks = blocks.iter().map(|&(i, o)| PageNumber::new(region, i, o));
+        Some((first + u64::from(start), blocks.collect()))
+    }
+
+    /// Holds taken, until [`Self::give_back`], the free blocks of [`Self::run_under`], so nothing
+    /// is placed in the run; returns the run's places and the blocks held.
+    pub(crate) fn hold_run(&self, block: (u8, u64)) -> Option<(Range<u64>, Vec<PageNumber>)> {
+        let (at, blocks) = self.run_under(block)?;
+        let mut state = self.state.lock().unwrap();
+        for page in &blocks {
+            let allocator = state.get_region_mut(page.region);
+            assert!(allocator.record_alloc(page.page_index, page.page_order));
+        }
+        Some((at..at + (1 << block.0), blocks))
+    }
+
+    /// Gives back to the allocator the blocks [`Self::hold_run`] held
+    pub(crate) fn give_back(&self, held: Vec<PageNumber>) {
+        let mut state = self.state.lock().unwrap();
+        for page in held {
+            let allocator = state.get_region_mut(page.region);
+            let order = allocator.free(page.page_index, page.page_order);
+            state.get_region_tracker_mut().mark_free(order, page.region);
+        }
     }
 
     /// Asserts that the file is consistent and this handle a live writer: see `CONSISTENT_BYTE`.

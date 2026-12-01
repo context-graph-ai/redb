@@ -477,13 +477,6 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
         })
     }
 
-    pub(crate) fn visit_all_pages<F>(&self, visitor: F) -> Result
-    where
-        F: FnMut(&PagePath) -> Result,
-    {
-        self.read_tree()?.visit_all_pages(visitor)
-    }
-
     pub(crate) fn get_root(&self) -> Option<BtreeHeader> {
         self.root
     }
