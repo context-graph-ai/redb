@@ -1068,6 +1068,15 @@ impl<'a, 'b> LeafBuilder<'a, 'b> {
         )
     }
 
+    // The pages a leaf of `pairs` is given: one, or a power of two when they take more
+    fn pages(&self, pairs: &[(Parts<'a>, &'a [u8])]) -> usize {
+        let (_, keys, values) = self.measure(pairs);
+        let required = self.required_bytes(pairs.len(), keys + values);
+        required
+            .div_ceil(self.page_allocator.get_page_size())
+            .next_power_of_two()
+    }
+
     // Returns the two halves, and the separator to store between them in their parent
     pub(super) fn build_split<'txn, K: Key>(
         self,
@@ -1094,6 +1103,25 @@ impl<'a, 'b> LeafBuilder<'a, 'b> {
             if first_split_key_bytes + first_split_value_bytes >= total_size / 2 {
                 break;
             }
+        }
+        if let Some((at, fresh)) = at {
+            let (pairs, last) = (&self.pairs, self.pairs.len() - 1);
+            let run_end = fresh
+                && (at == last
+                    || (K::compares_as_bytes()
+                        && at > 0
+                        && common(&pairs[at - 1].0, &pairs[at].0)
+                            >= common(&pairs[at].0, &pairs[at + 1].0) + 4));
+            let places = if run_end {
+                [at + 1, at, division]
+            } else {
+                [division, at + 1, at]
+            };
+            division = places
+                .into_iter()
+                .filter(|place| (1..=last).contains(place))
+                .min_by_key(|&place| self.pages(&pairs[..place]) + self.pages(&pairs[place..]))
+                .unwrap();
         }
 
         // num_pairs is stored as a u16, so neither half may exceed u16::MAX pairs. The

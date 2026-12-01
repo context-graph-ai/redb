@@ -112,6 +112,15 @@ Boundary: while a peeked table lives, opening it or deleting it for writing, pee
 committing the transaction are refused. A peeked table kept past the end of its transaction, and
 every guard taken from it, is the caller's duty: drop them before the transaction ends.
 
+## Smaller leaves
+
+In that store, bytes left unused inside the pages in use are 3.2% of them at rest, 4.7%
+after three rounds of erasing half the rows and adding as many, and free pages are 0.2% of the
+file.
+
+These changes are always on. They change how leaves are written, so they change the bytes of the
+file, not the API.
+
 - `Key::compares_as_bytes` is new, with a default of `false`. It says whether a key type orders keys
   exactly as their bytes. Only `&[u8]` answers `true`.
 - A leaf of such keys keeps once the leading bytes that all its keys share, at most 255. Such a
@@ -119,6 +128,14 @@ every guard taken from it, is the caller's duty: drop them before the transactio
   every later key without them. A tree whose values are the unit type, such as the value sets of a
   multimap table, shares nothing and is written as upstream writes it. An edit in place leaves the
   shared bytes where they are; a key that no longer begins with them rebuilds the leaf instead.
+- A leaf that must split is cut at whichever of three places gives two halves that take the fewest
+  pages; the first of the three wins a tie. The three are after the pair just inserted, before it,
+  and where half the bytes are. For a new pair that ends a run of inserted keys (so a table written
+  in key order has full leaves) they are tried in that order; otherwise half the bytes comes first.
+- A leaf left under a third of a page by a deletion is joined with its neighbour on the left (on the
+  right, for the first leaf), but only when the two fit one page together; the joined leaf then
+  replaces both. When they do not fit, the thin leaf is rebuilt alone and the neighbour is kept as it
+  is.
 - A compaction in `CompactionMode::Maximum` writes every leaf it packs as a plain redb leaf,
   without shared key bytes, so a table whose keys have long shared beginnings can take more bytes
   after it. Ordinary writes share again as they rewrite leaves.

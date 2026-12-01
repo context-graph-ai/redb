@@ -1,15 +1,16 @@
+#[cfg(test)]
+use crate::tree_store::PageHint;
 use crate::tree_store::btree_base::{
     BRANCH, BranchAccessor, BranchBuilder, BranchMutator, Checksum, DEFERRED, LEAF, LeafAccessor,
     LeafBuilder, LeafMutator, OwnedEntryBuffer, RawBranchBuilder, SHARING_LEAF, branch_separator,
     is_single_large_value, leaf_below_merge_threshold, leaf_split_required, pack_leaf_ranges,
-    retained_after_removals,
 };
 use crate::tree_store::btree_mutator::DeletionResult::{
     DeletedBranch, DeletedSubtree, PartialBranch, PartialLeaf, Subtree,
 };
 use crate::tree_store::page_store::{Page, PageImpl, PageMut, ScopedBorrow};
 use crate::tree_store::{
-    AccessGuardMutInPlace, BtreeHeader, PageAllocator, PageHint, PageNumber, PageTracker,
+    AccessGuardMutInPlace, BtreeHeader, PageAllocator, PageNumber, PageTracker,
 };
 use crate::types::{Key, Value};
 use crate::{AccessGuard, Result};
@@ -20,6 +21,8 @@ use alloc::vec::Vec;
 use core::cmp::{max, min};
 use core::marker::PhantomData;
 use core::ops::Range;
+
+mod leaf_delete;
 
 #[derive(Debug)]
 enum DeletionResult {
@@ -96,6 +99,8 @@ struct InsertionResult<'a, V: Value + 'static> {
 pub(crate) struct MutateHelper<'a, 'b, K: Key, V: Value> {
     root: &'b mut Option<BtreeHeader>,
     pub(crate) keep_old: bool,
+    // The leaf a delete's leaf would join: its page, its checksum, and whether it is to the right
+    sibling: Option<(PageNumber, Checksum, bool)>,
     page_allocator: &'b PageAllocator,
     freed: &'b mut Vec<PageNumber>,
     allocated: &'b Arc<PageTracker>,
@@ -114,6 +119,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         Self {
             root,
             keep_old: true,
+            sibling: None,
             page_allocator,
             freed,
             allocated,
@@ -967,7 +973,8 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                         old_value: existing_value,
                     }
                 } else {
-                    let (new_page1, split_key, new_page2) = builder.build_split::<K>()?;
+                    let (new_page1, split_key, new_page2) =
+                        builder.build_split_at::<K>(Some((position, !found)))?;
                     let split_key = split_key.to_vec();
                     let page_number = page.get_page_number();
                     let existing_value = if found {
@@ -1231,7 +1238,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
     )> {
         let accessor = LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
         assert!(position < accessor.num_pairs());
-        let plan = self.plan_leaf_delete(&accessor, &[position]);
+        let plan = self.plan_leaf_delete(&accessor, &[position])?;
         let uncommitted = self.page_allocator.uncommitted(page.get_page_number());
 
         // Fast-path for dirty pages: perform in-place removal without allocating a new page.
@@ -1332,7 +1339,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         let accessor = LeafAccessor::new(page.memory(), K::fixed_width(), V::fixed_width());
         assert!(*indexes.last().unwrap() < accessor.num_pairs());
 
-        let plan = self.plan_leaf_delete(&accessor, indexes);
+        let plan = self.plan_leaf_delete(&accessor, indexes)?;
         let page_number = page.get_page_number();
 
         if allow_in_place
@@ -1361,29 +1368,6 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         drop(page);
         self.conditional_free(page_number);
         Ok(result)
-    }
-
-    fn plan_leaf_delete(&self, accessor: &LeafAccessor<'_>, indexes: &[usize]) -> LeafDeletePlan {
-        let (retained_pairs, retained_bytes) = retained_after_removals(accessor, indexes);
-
-        let disposition = if retained_pairs == 0 {
-            LeafDeleteDisposition::Delete
-        } else if leaf_below_merge_threshold(
-            retained_pairs,
-            retained_bytes,
-            K::fixed_width(),
-            V::fixed_width(),
-            self.page_allocator.get_page_size(),
-        ) {
-            LeafDeleteDisposition::Merge
-        } else {
-            LeafDeleteDisposition::Rebuild
-        };
-
-        LeafDeletePlan {
-            retained_pairs,
-            disposition,
-        }
     }
 
     fn build_leaf_except_indexes(
@@ -1435,16 +1419,16 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         allow_in_place: bool,
     ) -> Result<(DeletionResult, Option<AccessGuard<'a, V>>)> {
         let original_page_number = page.get_page_number();
-        let (child_index, child_page_number) = {
+        let (child_index, child_page) = {
             let accessor = BranchAccessor::new(&page, K::fixed_width());
-            accessor.child_for_key::<K>(key)
+            let (child_index, _) = accessor.child_for_key::<K>(key);
+            let merge_with = if child_index == 0 { 1 } else { child_index - 1 };
+            let sibling = accessor.child_page(merge_with).unwrap();
+            let checksum = accessor.child_checksum(merge_with).unwrap();
+            self.sibling = Some((sibling, checksum, merge_with > child_index));
+            (child_index, self.get_child(&accessor, child_index)?)
         };
-        let (result, found) = self.delete_helper(
-            self.page_allocator
-                .get_page(child_page_number, PageHint::None)?,
-            key,
-            allow_in_place,
-        )?;
+        let (result, found) = self.delete_helper(child_page, key, allow_in_place)?;
         if found.is_none() {
             // Subtree unchanged; caller identifies this via `found.is_none()`.
             return Ok((Subtree(original_page_number), None));
@@ -1598,13 +1582,8 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                     let page_number = accessor.child_page(i).unwrap();
                     let page_checksum = accessor.child_checksum(i).unwrap();
                     if i == merge_with {
-                        let mut child_builder = LeafBuilder::new(
-                            self.page_allocator,
-                            self.allocated,
-                            retained_pairs + merge_with_accessor.num_pairs(),
-                            K::fixed_width(),
-                            V::fixed_width(),
-                        );
+                        let mut child_builder =
+                            self.leaf_builder(retained_pairs + merge_with_accessor.num_pairs());
                         if child_index < merge_with {
                             Self::push_all_except_deleted(
                                 &mut child_builder,
