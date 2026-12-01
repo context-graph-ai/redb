@@ -96,7 +96,15 @@ Promise: a program does not pay for bytes it does not use.
   old value.
 - `ReadTransaction::root_bytes(table)` is new. It returns the size in bytes of the root page of a
   table, read from the table's header alone; a table with no root gives 0.
+- `WriteTransaction::peek_table` is new. It opens a table for reading at its current, uncommitted
+  state without opening it for writing, and fails with `TableAlreadyOpen` when the table is open
+  for writing in the transaction.
+
 These are plain additions. A program that does not call them gets what upstream gives.
+
+Boundary: while a peeked table lives, opening it or deleting it for writing, peeking it again, and
+committing the transaction are refused. A peeked table kept past the end of its transaction, and
+every guard taken from it, is the caller's duty: drop them before the transaction ends.
 
 Bytes 3840 to 4095 of page 0 are contextdb's. The header ends at byte 320 and the first region starts
 at the page size, 4096 by default; this fork never writes or reads the bytes between, and contextdb

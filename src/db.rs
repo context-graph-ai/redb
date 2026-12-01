@@ -505,6 +505,9 @@ pub(crate) enum TransactionGuard {
     // Used for internal accesses that happen outside of any tracked transaction,
     // such as opening the database, repairing it, and running integrity checks.
     Untracked,
+    // A table read inside a write transaction: while a clone of this guard lives, the table
+    // counts as open in that transaction
+    Peeked(Arc<TransactionGuard>),
 }
 
 impl TransactionGuard {
@@ -550,6 +553,7 @@ impl TransactionGuard {
         match self {
             Self::Read { tracker, .. } => tracker,
             Self::Write { slot, .. } => &slot.tracker,
+            Self::Peeked(guard) => guard.tracker(),
             Self::Untracked => unreachable!("an untracked guard has no tracker"),
         }
     }
@@ -585,6 +589,7 @@ impl TransactionGuard {
             Self::Read { transaction_id, .. } | Self::Write { transaction_id, .. } => {
                 *transaction_id
             }
+            Self::Peeked(guard) => guard.id(),
             Self::Untracked => {
                 panic!("TransactionGuard::id() called on an untracked guard")
             }
@@ -608,7 +613,7 @@ impl Drop for TransactionGuard {
                 // Leave `Live` before the fields drop the writer lock and then the slot.
                 slot.tracker.begin_finalizing();
             }
-            Self::Untracked => {}
+            Self::Untracked | Self::Peeked(_) => {}
         }
     }
 }

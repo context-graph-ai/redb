@@ -613,6 +613,12 @@ impl SystemNamespace {
 
 struct TableNamespace {
     open_tables: BTreeMap<String, &'static panic::Location<'static>>,
+    // Each table peeked in this transaction, where it was last peeked, and the guard its peeks hold
+    peeked: Vec<(
+        String,
+        &'static panic::Location<'static>,
+        Arc<TransactionGuard>,
+    )>,
     allocated_pages: Arc<PageTracker>,
     freed_pages: Arc<Mutex<Vec<PageNumber>>>,
     table_tree: TableTreeMut,
@@ -637,6 +643,7 @@ impl TableNamespace {
         );
         Self {
             open_tables: BTreeMap::default(),
+            peeked: Vec::new(),
             table_tree,
             freed_pages,
             allocated_pages: allocated,
@@ -652,8 +659,38 @@ impl TableNamespace {
         }
     }
 
+    // Where a table open, or peeked and still alive, was opened
+    fn open_at(&self, name: &str) -> Option<&'static panic::Location<'static>> {
+        let alive =
+            |(peeked, _, guard): &&(String, _, _)| peeked == name && Arc::strong_count(guard) > 1;
+        let peeked = self.peeked.iter().find(alive).map(|(_, at, _)| *at);
+        self.open_tables.get(name).copied().or(peeked)
+    }
+
+    fn none_open(&self) -> bool {
+        let alive = |(.., guard): &(_, _, Arc<_>)| Arc::strong_count(guard) > 1;
+        self.open_tables.is_empty() && !self.peeked.iter().any(alive)
+    }
+
+    // The guard a table peeked from `at` holds, made once per table and transaction
+    fn peek(
+        &mut self,
+        name: &str,
+        at: &'static panic::Location<'static>,
+        guard: &Arc<TransactionGuard>,
+    ) -> Arc<TransactionGuard> {
+        let index = self.peeked.iter().position(|(peeked, ..)| peeked == name);
+        let index = index.unwrap_or_else(|| {
+            let held = Arc::new(TransactionGuard::Peeked(guard.clone()));
+            self.peeked.push((name.to_string(), at, held));
+            self.peeked.len() - 1
+        });
+        self.peeked[index].1 = at;
+        self.peeked[index].2.clone()
+    }
+
     fn set_root(&mut self, root: Option<BtreeHeader>) {
-        assert!(self.open_tables.is_empty());
+        assert!(self.none_open());
         self.table_tree.set_root(root);
     }
 
@@ -663,7 +700,7 @@ impl TableNamespace {
         name: &str,
         table_type: TableType,
     ) -> Result<(Option<BtreeHeader>, u64), TableError> {
-        if let Some(location) = self.open_tables.get(name) {
+        if let Some(location) = self.open_at(name) {
             return Err(TableError::TableAlreadyOpen(name.to_string(), location));
         }
 
@@ -727,7 +764,7 @@ impl TableNamespace {
         new_name: &str,
         table_type: TableType,
     ) -> Result<(), TableError> {
-        if let Some(location) = self.open_tables.get(name) {
+        if let Some(location) = self.open_at(name) {
             return Err(TableError::TableAlreadyOpen(name.to_string(), location));
         }
 
@@ -772,7 +809,7 @@ impl TableNamespace {
 
     #[track_caller]
     fn inner_delete(&mut self, name: &str, table_type: TableType) -> Result<bool, TableError> {
-        if let Some(location) = self.open_tables.get(name) {
+        if let Some(location) = self.open_at(name) {
             return Err(TableError::TableAlreadyOpen(name.to_string(), location));
         }
 
@@ -1537,6 +1574,34 @@ impl WriteTransaction {
         self.tables.lock().unwrap().open_table(self, definition)
     }
 
+    /// Reads the current uncommitted table without opening it for mutation.
+    /// Drop this table and every guard from it before writing, committing or aborting.
+    /// Keeping a range over pages written in this transaction past an abort is the caller's
+    /// error: the abort frees pages the range holds, and a debug build panics.
+    #[track_caller]
+    pub fn peek_table<K: Key + 'static, V: Value + 'static>(
+        &self,
+        definition: TableDefinition<K, V>,
+    ) -> Result<ReadOnlyTable<K, V>, TableError> {
+        let mut tables = self.tables.lock().unwrap();
+        let name = definition.name();
+        if let Some(location) = tables.open_at(name) {
+            return Err(TableError::TableAlreadyOpen(name.to_string(), location));
+        }
+        let header = tables
+            .table_tree
+            .get_table::<K, V>(name, TableType::Normal)?
+            .ok_or_else(|| TableError::TableDoesNotExist(name.to_string()))?;
+        let guard = tables.peek(name, panic::Location::caller(), &self.transaction_guard);
+        Ok(ReadOnlyTable::new(
+            name.to_string(),
+            header.private_get_root(),
+            PageHint::None,
+            guard,
+            PageResolver::new(self.mem.clone()),
+        )?)
+    }
+
     /// Open the given table
     ///
     /// The table will be created if it does not exist
@@ -1679,12 +1744,12 @@ impl WriteTransaction {
         mut self,
         header_lock: Option<&HeaderGuard<'_>>,
     ) -> Result<(), CommitError> {
-        // Set completed flag first, so that we don't go through the abort() path on drop, if this fails
-        self.completed = true;
         // A table still open here was leaked rather than dropped, as by mem::forget(), so it
         // never recorded its root. Committing would publish the root it was opened with, whose
         // pages it has freed
-        if self.is_poisoned() || !self.tables.lock().unwrap().open_tables.is_empty() {
+        if self.is_poisoned() || !self.tables.lock().unwrap().none_open() {
+            // Set completed flag first, so that we don't go through the abort() path on drop, if this fails
+            self.completed = true;
             self.abort_inner()?;
             return Err(CommitError::TransactionPoisoned);
         }
@@ -2259,7 +2324,7 @@ impl WriteTransaction {
     pub(crate) fn pack_tables(&mut self) -> Result<bool> {
         let mut budget = MAX_PAGES_PER_PACK;
         let mut tables = self.tables.lock().unwrap();
-        assert!(tables.open_tables.is_empty());
+        assert!(tables.none_open());
         tables.table_tree.pack_tables(&mut budget)
     }
 
