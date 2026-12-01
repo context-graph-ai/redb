@@ -1580,9 +1580,7 @@ impl<'b> LeafMutator<'b> {
         );
 
         // Update value end pointers for i..num_pairs
-        for j in i..num_pairs {
-            self.update_value_end(j, value_delta);
-        }
+        self.move_value_ends(i..num_pairs, value_delta);
 
         // Shift trailing values to accommodate the new value size
         let mut dest: usize = (isize::try_from(shift_value_start).unwrap() + value_delta)
@@ -1630,21 +1628,12 @@ impl<'b> LeafMutator<'b> {
         } else {
             0
         };
-        for j in 0..i {
-            self.update_key_end(j, (key_ptr_size + value_ptr_size).try_into().unwrap());
-            let value_delta: isize = (key_ptr_size + value_ptr_size + key.len())
-                .try_into()
-                .unwrap();
-            self.update_value_end(j, value_delta);
-        }
-        for j in i..num_pairs {
-            let key_delta: isize = (key_ptr_size + value_ptr_size + key.len())
-                .try_into()
-                .unwrap();
-            self.update_key_end(j, key_delta);
-            let value_delta = key_delta + isize::try_from(value.len()).unwrap();
-            self.update_value_end(j, value_delta);
-        }
+        let key_delta = isize::try_from(key_ptr_size + value_ptr_size + key.len()).unwrap();
+        self.move_key_ends(0..i, (key_ptr_size + value_ptr_size).try_into().unwrap());
+        self.move_value_ends(0..i, key_delta);
+        self.move_key_ends(i..num_pairs, key_delta);
+        let value_delta = key_delta + isize::try_from(value.len()).unwrap();
+        self.move_value_ends(i..num_pairs, value_delta);
 
         let new_num_pairs = num_pairs + 1;
         self.page[2..4].copy_from_slice(&u16::try_from(new_num_pairs).unwrap().to_le_bytes());
@@ -1727,19 +1716,13 @@ impl<'b> LeafMutator<'b> {
         } else {
             0
         };
-        for j in 0..i {
-            self.update_key_end(j, -isize::try_from(key_ptr_size + value_ptr_size).unwrap());
-            let value_delta = -isize::try_from(key_ptr_size + value_ptr_size).unwrap()
-                - isize::try_from(key_end - key_start).unwrap();
-            self.update_value_end(j, value_delta);
-        }
-        for j in (i + 1)..num_pairs {
-            let key_delta = -isize::try_from(key_ptr_size + value_ptr_size).unwrap()
-                - isize::try_from(key_end - key_start).unwrap();
-            self.update_key_end(j, key_delta);
-            let value_delta = key_delta - isize::try_from(value_end - value_start).unwrap();
-            self.update_value_end(j, value_delta);
-        }
+        let pointers = -isize::try_from(key_ptr_size + value_ptr_size).unwrap();
+        let key_delta = pointers - isize::try_from(key_end - key_start).unwrap();
+        self.move_key_ends(0..i, pointers);
+        self.move_value_ends(0..i, key_delta);
+        self.move_key_ends((i + 1)..num_pairs, key_delta);
+        let value_delta = key_delta - isize::try_from(value_end - value_start).unwrap();
+        self.move_value_ends((i + 1)..num_pairs, value_delta);
 
         // Left shift all the pointers & data
 
@@ -1956,6 +1939,22 @@ impl<'b> LeafMutator<'b> {
         }
     }
 
+    // Moves by `delta` the key ends the page keeps for `pairs`
+    fn move_key_ends(&mut self, pairs: Range<usize>, delta: isize) {
+        if self.fixed_key_size.is_none() {
+            move_ends(&mut self.page[4..], pairs, delta);
+        }
+    }
+
+    // Moves by `delta` the value ends the page keeps for `pairs`, which follow the key ends
+    fn move_value_ends(&mut self, pairs: Range<usize>, delta: isize) {
+        if self.fixed_value_size.is_none() {
+            let num_pairs = usize::from(u16::from_le_bytes(self.page[2..4].try_into().unwrap()));
+            let keys = usize::from(self.fixed_key_size.is_none()) * num_pairs;
+            move_ends(&mut self.page[4 + size_of::<u32>() * keys..], pairs, delta);
+        }
+    }
+
     fn update_key_end(&mut self, i: usize, delta: isize) {
         if self.fixed_key_size.is_some() {
             return;
@@ -1987,6 +1986,15 @@ impl<'b> LeafMutator<'b> {
         );
         ptr = (isize::try_from(ptr).unwrap() + delta).try_into().unwrap();
         self.page[offset..(offset + size_of::<u32>())].copy_from_slice(&ptr.to_le_bytes());
+    }
+}
+
+// Moves by `delta` the ends, of four bytes each, kept for `pairs` at the start of `ends`
+fn move_ends(ends: &mut [u8], pairs: Range<usize>, delta: isize) {
+    let ends = &mut ends[size_of::<u32>() * pairs.start..size_of::<u32>() * pairs.end];
+    for end in ends.chunks_exact_mut(size_of::<u32>()) {
+        let moved = isize::try_from(u32::from_le_bytes((&*end).try_into().unwrap())).unwrap();
+        end.copy_from_slice(&u32::try_from(moved + delta).unwrap().to_le_bytes());
     }
 }
 
