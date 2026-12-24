@@ -391,6 +391,7 @@ impl UntypedBtreeMut {
             _ => unreachable!(),
         }
 
+        drop(old_page);
         let mut freed_pages = self.freed_pages.lock().unwrap();
         // No need to track allocations, because this method is only called during compaction when
         // there can't be any savepoints
@@ -1534,6 +1535,54 @@ mod tests {
             page_order: 0,
         };
         assert!(!visited.contains(&p3));
+    }
+
+    #[test]
+    fn relocate_uncommitted_leaf() {
+        use crate::tree_store::btree_base::RawLeafBuilder;
+        use crate::tree_store::{
+            AllocationPolicy, InMemoryBackend, PAGE_SIZE, TransactionalMemory,
+        };
+
+        let (mem, _writer_lock) = TransactionalMemory::new(
+            Box::new(InMemoryBackend::new()),
+            true,
+            PAGE_SIZE,
+            None,
+            0,
+            false,
+            crate::db::ConcurrencyMode::ExclusiveWriter,
+        )
+        .unwrap();
+        mem.reset_allocator_state().unwrap();
+        let mem = Arc::new(mem);
+        let page_allocator = PageAllocator::new(mem, AllocationPolicy::Default);
+        let allocated_pages = PageTracker::new_tracking();
+
+        let mut leaf = page_allocator
+            .allocate(PAGE_SIZE, &allocated_pages)
+            .unwrap();
+        {
+            let mut builder = RawLeafBuilder::new(leaf.memory_mut(), 1, Some(8), Some(8), 8);
+            builder.append(b"key12345", b"value123");
+        }
+        let old = leaf.get_page_number();
+        drop(leaf);
+        let new = page_allocator
+            .allocate(PAGE_SIZE, &allocated_pages)
+            .unwrap()
+            .get_page_number();
+        let mut tree = UntypedBtreeMut::new(
+            Some(BtreeHeader::new(old, DEFERRED, 1)),
+            page_allocator,
+            Arc::new(Mutex::new(Vec::new())),
+            Some(8),
+            Some(8),
+        );
+        let mut moves = PageNumberHashMap::default();
+        moves.insert(old, new);
+        assert!(tree.relocate(&moves).unwrap());
+        assert_eq!(tree.get_root().unwrap().root, new);
     }
 
     #[test]
