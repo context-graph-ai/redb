@@ -357,17 +357,16 @@ impl UntypedBtreeMut {
         checksum: Checksum,
         relocation_map: &PageNumberHashMap<PageNumber>,
     ) -> Result<Option<(PageNumber, Checksum)>> {
+        let Some(&destination) = relocation_map.get(&page_number) else {
+            return Ok(None);
+        };
         let old_page = self.page_allocator.get_checked_page(
             page_number,
             checksum,
             self.key_width,
             self.value_width,
         )?;
-        let mut new_page = if let Some(new_page_number) = relocation_map.get(&page_number) {
-            self.page_allocator.get_page_mut(*new_page_number)?
-        } else {
-            return Ok(None);
-        };
+        let mut new_page = self.page_allocator.get_page_mut(destination)?;
         new_page.memory_mut().copy_from_slice(old_page.memory());
 
         let node_mem = old_page.memory();

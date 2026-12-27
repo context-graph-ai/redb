@@ -2866,9 +2866,10 @@ impl WriteTransaction {
         let mut system_tables = self.system_tables.lock().unwrap();
         let allocator = tables.table_tree.page_allocator().clone();
         let mut visited = [BTreeMap::new(), BTreeMap::new()];
+        let continuing = from.is_some();
         let mut from = ((phase % 2 == 1).then_some(name), position.as_slice());
         let mut select =
-            |_: Option<&str>, path: &PagePath, read: &mut bool, page: Option<&[u8]>| {
+            |table: Option<&str>, path: &PagePath, read: &mut bool, page: Option<&[u8]>| {
                 if page.is_some() {
                     return Ok(true);
                 }
@@ -2917,7 +2918,9 @@ impl WriteTransaction {
                             above.extend(path.parents().iter().copied());
                             moving.insert(number, copy);
                             copies.extend(taken.drain(1..));
-                            *read = false;
+                            // The pages below are walked too, as a write before the next step can
+                            // replace this page; a pass's first step leaves the tables to the next
+                            *read &= table.is_some() || continuing;
                             return Ok(true);
                         }
                         // Passed by: with no room above it, or for this attempt, as a later one takes it

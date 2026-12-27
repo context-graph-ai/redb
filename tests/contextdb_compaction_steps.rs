@@ -40,6 +40,35 @@ fn page_rows(read: &ReadTransaction, count: u64) {
     }
 }
 #[test]
+fn a_step_that_moves_a_branch_can_move_its_leaves_too() {
+    const HOLE: TableDefinition<u64, &[u8]> = TableDefinition::new("hole");
+    let (_, db, _, _) = page_store("move-below-branch");
+    // The whole tree fits in one step above a hole larger than the tree. A writer
+    // between steps could replace its root every time, hiding all the leaves.
+    commit(&db, |write| fill(write, HOLE, 0..300, &[1; 3000]));
+    commit(&db, |write| fill(write, ROWS, 0..80, &[7; 3000]));
+    commit(&db, |write| assert!(write.delete_table(HOLE).unwrap()));
+    drain(&db, 2);
+    // Allow one step for the catalog and one for the table.
+    let mut moved = 0;
+    for round in 0..2 {
+        if round == 1 {
+            commit(&db, |write| fill(write, ROWS, 0..1, &[7; 3000]));
+        }
+        let mut write = db.begin_write().unwrap();
+        let place = write.compaction_position(false).unwrap().0;
+        let (step, _) = write
+            .compact_pages_choosing(256, place.as_deref(), 0, 0, &mut false)
+            .unwrap();
+        assert!(step.read + step.written <= 256, "{step:?}");
+        moved += step.moved;
+        write.commit().unwrap();
+    }
+    assert!(moved >= 80, "only {moved} pages moved in two steps");
+    page_rows(&db.begin_read().unwrap(), 80);
+}
+
+#[test]
 fn a_tidy_up_step_moves_pages_only_down_within_its_allowance() {
     // A step moves a page only to the lowest place wholly below it, is charged each
     // page it reads and writes once against one allowance, always moves the first movable page,
