@@ -1864,6 +1864,114 @@ fn reader_cuts(set: power_cut::CutSet) {
     );
 }
 
+fn opened_after_a_clean_close() -> (RecordingFile, Database) {
+    let file = RecordingFile::default();
+    let db = engine_options().create_with_backend(file.clone()).unwrap();
+    commit_rows(&db, 1..=200, 1);
+    commit_rows(&db, 1..=200, 2);
+    db.close().unwrap();
+    let db = engine_options().create_with_backend(file.clone()).unwrap();
+    (file, db)
+}
+
+/// What a kill or a first power cut can leave of the events from `start` on: the file after each of
+/// them, and each header write with only its first or only its last bytes.
+fn first_cuts(file: &RecordingFile, start: usize) -> Vec<Vec<u8>> {
+    let mut images = Vec::new();
+    for (at, event) in file.events_since(start).iter().enumerate() {
+        let before = file.replay(start + at, true);
+        if let Event::Write { offset: 0, data } = event {
+            for part in [0..64, 64..data.len()] {
+                let mut image = before.clone();
+                image[part.clone()].copy_from_slice(&data[part]);
+                images.push(image);
+            }
+        }
+        images.push(before);
+    }
+    images.push(file.image());
+    images.dedup();
+    images
+}
+
+/// The open of a file that a cut left, and the first commit after it.
+fn first_commit_after(image: Vec<u8>) -> power_cut::Operation {
+    let file = RecordingFile::from_image(image);
+    let db = engine_options().create_with_backend(file.clone()).unwrap();
+    let mut store = Recorder {
+        file: file.clone(),
+        old: power_cut::commit_of(&db),
+        ops: Vec::new(),
+    };
+    commit_rows(&db, 1..=1, 40);
+    store.record("an open after a cut", 0, power_cut::commit_of(&db));
+    std::mem::forget(db);
+    store.ops.pop().unwrap()
+}
+
+/// The cuts of the first commit after each open that follows a cut of `change`, which is made on a
+/// store opened after a clean close.
+fn cuts_after_a_cut_of(change: impl FnOnce(Database)) {
+    let (file, db) = opened_after_a_clean_close();
+    let start = file.mark();
+    change(db);
+    let ops: Vec<_> = first_cuts(&file, start)
+        .into_iter()
+        .map(first_commit_after)
+        .collect();
+    let core = power_cut::CutSet::Core;
+    let tallies = power_cut::run(&ops, power_cut::Who::Writer, &writer_cut, threads(), core);
+    let wrong: Vec<_> = tallies
+        .iter()
+        .flat_map(|tally| tally.failures.iter().chain(&tally.failures_inside_a_page))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "an open after a kill or a power cut may leave a commit behind and use its pages again; after another cut the store opens on the commit that open stood on or on the new one, never on the one left behind:\n{wrong:#?}"
+    );
+}
+
+#[test]
+fn a_cut_of_a_two_phase_commit_and_then_a_power_cut_open_on_a_whole_commit() {
+    cuts_after_a_cut_of(|db| {
+        let mut write = db.begin_write().unwrap();
+        write.set_two_phase_commit(true);
+        fill(&write, ROWS, 1..=300, &[3; 200]);
+        write.commit().unwrap();
+        std::mem::forget(db);
+    });
+}
+
+/// The same of a commit past the longest list, which a torn header write left behind. Its pages are
+/// proved by its roots alone, so one that is used again below them would not be noticed.
+#[test]
+fn a_cut_of_a_commit_past_the_longest_list_and_then_a_power_cut_open_on_a_whole_commit() {
+    let (file, db) = opened_after_a_clean_close();
+    let start = file.mark();
+    commit(&db, |write| fill(write, ROWS, 1..=66_000, &[7; 3000]));
+    std::mem::forget(db);
+    let events = file.events_since(start);
+    let header = events.iter().position(is_header).unwrap();
+    let Event::Write { data, .. } = &events[header] else {
+        unreachable!()
+    };
+    let mut image = file.replay(start + header, true);
+    image[64..data.len()].copy_from_slice(&data[64..]);
+    drop((file, events));
+
+    let op = first_commit_after(image);
+    let mut disk = op.base.clone();
+    for (at, event) in op.events.iter().enumerate() {
+        if let Event::Write { offset: 0, data } = event {
+            let mut torn = disk.clone();
+            torn[..64].copy_from_slice(&data[..64]);
+            let (verdict, _) = writer_cut(torn, &[op.old.clone(), op.new.clone()]);
+            assert_eq!(verdict, power_cut::Verdict::Right, "event {at} torn");
+        }
+        apply(&mut disk, event);
+    }
+}
+
 /// Every row a read serves; none when the table was never made.
 fn rows_or_none(read: &impl ReadableDatabase) -> Result<Vec<(u64, Vec<u8>)>, redb::Error> {
     let read = read.begin_read()?;

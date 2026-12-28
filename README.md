@@ -252,6 +252,8 @@ pages are found afterwards, a bounded step at a time.
   list is damaged, or a list entry is repeated or out of order, or the chain of list pages loops,
   the open falls back to the commit before it. When the dropped commit's mark was clear, it had
   returned, and `Database::opened_past_damaged_commit()` answers true for the life of the handle.
+- An open that leaves a commit behind takes it out of the header before any of its pages is used
+  again, so that no later cut can bring it back.
 - Every page of the file then counts as taken until `Database::recovery_step(allowance)` has
   found the free ones. Each call looks at up to `allowance` pages, waits for a write transaction
   to end, and returns how many are left; it returns 0 when none are. The sweep first marks every

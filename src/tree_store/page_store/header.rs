@@ -514,6 +514,14 @@ impl DatabaseHeader {
         slot.corrupt_bytes = None;
     }
 
+    /// Takes the primary's commit into the other slot where that names a newer one, which the open
+    /// left behind. The newer one's pages are used again, and a torn header write could name it
+    pub(super) fn forget_newer_secondary(&mut self) {
+        if self.secondary_slot().transaction_id > self.primary_slot().transaction_id {
+            self.transaction_slots[self.primary_slot ^ 1] = self.primary_slot().clone();
+        }
+    }
+
     pub(super) fn swap_primary_slot(&mut self) {
         self.primary_slot ^= 1;
     }

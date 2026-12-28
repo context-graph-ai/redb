@@ -1737,6 +1737,7 @@ impl TransactionalMemory {
         let mut state = self.state.lock().unwrap();
         assert!(!state.header.recovery_required);
         state.header.recovery_required = true;
+        state.header.forget_newer_secondary();
         self.write_header(&state.header, &header_lock)?;
         self.storage.flush()
     }
