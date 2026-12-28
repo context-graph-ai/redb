@@ -6,7 +6,7 @@
 #![cfg(unix)]
 
 use redb::{
-    BackendError, Builder, Database, ReadableDatabase, ReadableTable, StorageBackend,
+    BackendError, Builder, CommitError, Database, ReadableDatabase, ReadableTable, StorageBackend,
     WriteTransaction,
 };
 use std::collections::BTreeMap;
@@ -302,4 +302,62 @@ fn a_commit_whose_read_fails_while_releasing_freed_pages_leaves_the_store_as_bef
             broken.join("\n")
         );
     }
+}
+
+/// More freed pages than one release takes, in a list of many short entries: the release stops part
+/// way through it. An entry it could not take off the list would have its pages released again, so
+/// the caller is told, and a commit all the same is refused.
+fn a_failed_read_is_told_and_nothing_is_committed_after(
+    name: &str,
+    release: fn(&mut WriteTransaction) -> redb::Result,
+) {
+    let path = path(Settings::Engine, name);
+    let mut store = open(Settings::Engine, &path);
+    let commit = |db: &Database, version| {
+        let write = db.begin_write().unwrap();
+        common::fill(&write, ROWS, 0..20, &[version; 3_000]);
+        write.commit().unwrap();
+    };
+    commit(&store.db, 0);
+    let read = store.db.begin_read().unwrap();
+    (0..400).for_each(|n| commit(&store.db, n as u8));
+    drop(read);
+    store.db.set_file_size_limit(Some(common::length(&path)));
+    for failing in 1.. {
+        let mut write = store.db.begin_write().unwrap();
+        store.countdown.store(failing, Relaxed);
+        let released = release(&mut write);
+        let failed = store.countdown.swap(0, Relaxed) <= 0;
+        assert_eq!(released.is_err(), failed, "read {failing}");
+        if !failed {
+            assert!(failing > 1);
+            break;
+        }
+        assert!(release(&mut write).is_err(), "read {failing}");
+        common::fill(&write, ROWS, 0..20, &[1; 3_000]);
+        let committed = write.commit();
+        assert!(
+            matches!(committed, Err(CommitError::TransactionPoisoned)),
+            "read {failing}: {committed:?}"
+        );
+    }
+    (1..=6).for_each(|version| commit(&store.db, version));
+    assert!(store.db.check_integrity().unwrap());
+    drop(store);
+    let mut db = open(Settings::Engine, &path).db;
+    let rows = read_rows(&db).unwrap();
+    assert!(rows.len() == 20 && rows.values().all(|value| value == &[6; 3_000]));
+    assert!(db.check_integrity().unwrap());
+}
+
+#[test]
+fn a_release_whose_read_fails_says_so_and_its_transaction_commits_nothing() {
+    a_failed_read_is_told_and_nothing_is_committed_after("release", |write| write.release_freed());
+}
+
+#[test]
+fn a_prepared_commit_whose_read_fails_says_so_and_its_transaction_commits_nothing() {
+    a_failed_read_is_told_and_nothing_is_committed_after("prepare", |write| {
+        write.prepare_compaction_commit()
+    });
 }

@@ -5,6 +5,7 @@
 
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, StorageError};
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering::Relaxed;
 
 #[path = "support/common.rs"]
@@ -193,4 +194,93 @@ fn at_the_size_limit_a_write_takes_the_pages_earlier_commits_freed_once_it_relea
         "{taken} rows fit after the release, {refused} before"
     );
     write.abort().unwrap();
+}
+
+/// A value type that panics where a table of it is opened, inside the library.
+#[derive(Debug)]
+struct Panics;
+
+impl redb::Value for Panics {
+    type SelfType<'a> = ();
+    type AsBytes<'a> = [u8; 0];
+    fn fixed_width() -> Option<usize> {
+        Some(0)
+    }
+    fn from_bytes<'a>(_: &'a [u8])
+    where
+        Self: 'a,
+    {
+    }
+    fn as_bytes<'a, 'b: 'a>(_: &'a ()) -> [u8; 0]
+    where
+        Self: 'b,
+    {
+        []
+    }
+    fn type_name() -> redb::TypeName {
+        panic!("while the transaction is open")
+    }
+}
+
+/// Were the pages it released left free, which the last commit still lists, a later commit would be
+/// told it is saved and write over pages it is made of.
+fn what_is_saved_is_there_after(ends_with_a_panic: fn(redb::WriteTransaction)) {
+    let filler = redb::TableDefinition::<u64, &[u8]>::new("filler");
+    for written in 0..30 {
+        let path = folder("panic-past-released").join("data");
+        let db = engine::engine_writer(&path);
+        let commit = |rows, table, value: &[u8]| {
+            let write = db.begin_write()?;
+            common::fill(&write, table, rows, value);
+            write.commit().unwrap();
+            Ok::<_, redb::TransactionError>(())
+        };
+        commit(0..600, ROWS, &[1; 1_000]).unwrap();
+        commit(0..300, filler, &[1; 3_000]).unwrap();
+        let write = db.begin_write().unwrap();
+        write.delete_table(filler).unwrap();
+        write.commit().unwrap();
+        commit(77..78, ROWS, &[5; 100]).unwrap();
+        db.set_file_size_limit(Some(length(&path)));
+        let mut write = db.begin_write().unwrap();
+        write.release_freed().unwrap();
+        common::fill(&write, ROWS, 0..written, &[8; 1_000]);
+        let ended = catch_unwind(AssertUnwindSafe(|| ends_with_a_panic(write)));
+        assert!(ended.is_err());
+        let saved = commit(78..79, ROWS, &[9; 100]).is_ok();
+        drop(db);
+        let mut db = engine::engine_writer(&path);
+        assert!(db.check_integrity().unwrap(), "{written} rows");
+        let read = db.begin_read().unwrap();
+        let table = read.open_table(ROWS).unwrap();
+        let row = table.get(78).unwrap().unwrap();
+        assert_eq!(row.value()[0] == 9, saved, "{written} rows");
+    }
+}
+
+fn catch_a_panic_of(write: &redb::WriteTransaction) {
+    let table = redb::TableDefinition::<u64, Panics>::new("panics");
+    let opened = catch_unwind(AssertUnwindSafe(|| write.open_table(table).is_ok()));
+    assert!(opened.is_err());
+}
+
+#[test]
+fn what_is_saved_after_a_panic_past_released_pages_is_there_at_the_next_open() {
+    what_is_saved_is_there_after(|_write| panic!("while the transaction is open"));
+}
+
+#[test]
+fn what_is_saved_after_a_caught_panic_and_an_abort_is_there_at_the_next_open() {
+    what_is_saved_is_there_after(|write| {
+        catch_a_panic_of(&write);
+        write.abort().unwrap();
+    });
+}
+
+#[test]
+fn what_is_saved_after_a_caught_panic_and_a_drop_is_there_at_the_next_open() {
+    what_is_saved_is_there_after(|write| {
+        catch_a_panic_of(&write);
+        drop(write);
+    });
 }

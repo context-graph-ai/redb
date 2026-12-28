@@ -1009,6 +1009,10 @@ pub struct CompactionStep {
 /// dropped while this transaction is live, the transaction remains usable and the database
 /// closes when the transaction commits, aborts, or is dropped
 pub struct WriteTransaction {
+    // Armed while pages this transaction released are neither committed nor taken back: they are
+    // free though the last commit lists them, so nothing is to take them. The first field, for it
+    // is dropped before the guard lets the next writer in, also where a panic cut the drop short
+    released_latch: AllocatorStateLatch,
     transaction_tracker: Arc<TransactionTracker>,
     mem: Arc<TransactionalMemory>,
     initial_layout: DatabaseLayout,
@@ -1067,6 +1071,7 @@ impl WriteTransaction {
         let system_tables = SystemNamespace::new(system_page, guard.clone(), page_allocator);
 
         Ok(Self {
+            released_latch: AllocatorStateLatch { mem: None },
             transaction_tracker,
             mem: mem.clone(),
             initial_layout,
@@ -1858,6 +1863,7 @@ impl WriteTransaction {
         let latch = AllocatorStateLatch::arm(self.mem.clone());
         let result = self.commit_inner_helper(header_lock);
         if result.is_ok() {
+            self.released_latch.mem = None;
             latch.disarm();
         }
         result
@@ -2140,6 +2146,7 @@ impl WriteTransaction {
         for page in mem::take(&mut self.released) {
             self.mem.mark_page_allocated(page)?;
         }
+        self.released_latch.mem = None;
         let mut m = self.mem.compaction.lock().unwrap();
         (m.position.0, m.walk) = (false, m.committed);
         #[cfg(feature = "logging")]
@@ -2633,7 +2640,7 @@ impl WriteTransaction {
         self.shrink_policy = ShrinkPolicy::Maximum;
         self.limit_file_growth();
         self.release_freed_pages(RELEASE_PAGES)?;
-        self.prepare_commit(None)
+        self.prepare_commit(None).inspect_err(|_| self.poison())
     }
 
     // Holds the file at its length until the transaction ends, and takes the lowest pages
@@ -3003,6 +3010,8 @@ impl WriteTransaction {
     /// With a size limit set, releases within [`RELEASE_PAGES`] the pages earlier commits freed
     /// that no reader holds, so this transaction's writes take them before the file must grow;
     /// its commit releases the rest and an abort takes them again. Call it before writing.
+    ///
+    /// If it fails, the commit rolls back and returns [`CommitError::TransactionPoisoned`].
     pub fn release_freed(&mut self) -> Result {
         if *self.mem.file_size_limit.lock().unwrap() != u64::MAX {
             // A pending non-durable commit holds its durable commit as read, so none of the pages
@@ -3016,9 +3025,16 @@ impl WriteTransaction {
         Ok(())
     }
 
+    // One that failed can have freed pages whose entry is still in the list: neither a second one
+    // nor a commit is to go on from there
     fn release_freed_pages(&mut self, allowance: usize) -> Result {
+        if self.is_poisoned() {
+            return Err(StorageError::PreviousIo);
+        }
         let until = self.free_until(None)?;
-        self.release(until, allowance.saturating_sub(self.released.len()))
+        let allowance = allowance.saturating_sub(self.released.len());
+        self.release(until, allowance)
+            .inspect_err(|_| self.poison())
     }
 
     // A release that can open a lower place ends a rest, and has a pass under way walk again
@@ -3044,6 +3060,7 @@ impl WriteTransaction {
 
         let page_allocator = self.page_allocator();
         let mut free_page = |page| {
+            self.released_latch.mem.get_or_insert(self.mem.clone());
             self.released.push(page);
             // These pages cannot be unpersisted: free_until is bounded by
             // oldest_local_referenced_transaction, which pins back to the durable_ancestor of every
@@ -3112,6 +3129,8 @@ impl WriteTransaction {
             }
         }
         extracted_transactions.pop();
+        // Its error would otherwise be lost in the drop, with removals of pages released
+        entries.close()?;
 
         Ok(extracted_transactions)
     }

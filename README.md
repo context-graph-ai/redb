@@ -360,8 +360,8 @@ Switched on by: `set_manual_compaction(true)`; it defaults to `false`. The compa
 work on any database, and `RELEASE_PAGES` bounds a step's release on every database. The bounded
 release of an ordinary commit applies with `set_manual_compaction` or `set_incremental_recovery`.
 
-Boundary: a panic caught inside a compaction step, or inside the first stage of a commit, leaves
-the handle refusing writes until the next open. After a panic that poisons the library's state, close
+Boundary: a panic caught inside a compaction step, inside the first stage of a commit, or in a
+transaction that released pages, leaves the handle refusing writes until the next open. After a panic that poisons the library's state, close
 returns an error and writes nothing, and the file is left for the next open to recover.
 
 Boundary: open only files that this library or upstream wrote. A crafted file whose branch pages
