@@ -1,4 +1,4 @@
-use crate::db::TransactionGuard;
+use crate::db::{TransactionGuard, refused_for_room};
 use crate::error::CommitError;
 use crate::multimap_table::ReadOnlyUntypedMultimapTable;
 use crate::sealed::Sealed;
@@ -48,6 +48,14 @@ const MAX_PAGES_PER_COMPACTION: usize = 1_000_000;
 pub const RELEASE_PAGES: usize = 4096;
 // The pages of one entry of a freed-page list
 const RELEASE_BATCH: usize = 400;
+// The most non-durable commits that wait for one durable commit, and the most pages they may take
+// and the most they may free
+const GROUP_COMMITS: usize = 64;
+const GROUP_PAGES: usize = 8_192;
+// The pages kept free for that durable commit. It writes at least two lists for each commit, of the
+// pages taken and freed, with [`RELEASE_BATCH`] to a page, and one of all pages taken for an open
+// after a crash, with 508: together one page for 143. The rest is for the upper levels of the tables
+const ROOM_FOR_DURABLE_COMMIT: usize = 3 * GROUP_COMMITS + GROUP_PAGES / 128;
 // The system freed-page entry of a commit's list, whose pages a release files with its own
 pub(crate) const CHAIN_PAGINATION: u64 = 1 << 63;
 const MAX_RELEASE_PAGES: usize = 131_072;
@@ -398,6 +406,16 @@ pub enum Durability {
     /// Commits with this durability level are guaranteed to be persistent as soon as
     /// [`WriteTransaction::commit`] returns.
     Immediate,
+}
+
+/// The commit whose sync makes a [`WriteTransaction::commit_in_group`] durable
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum SyncedBy {
+    /// This one, which has synced, and with it those that waited
+    ThisCommit,
+    /// The next durable one. Until its sync has ended, a crash takes this commit away
+    NextCommit,
 }
 
 // These are the actual durability levels used internally. `Durability::Paranoid` is translated
@@ -1042,8 +1060,8 @@ pub struct WriteTransaction {
     growth_limit: Option<u64>,
     // With manual compaction, the free pages at the start, for the commit's low mark
     begun_free: Option<u64>,
-    // The freed-page entries this transaction has written to its list, and their pages
-    flushed: Mutex<(u64, u64)>,
+    // The pages this transaction has written to its freed-page list
+    flushed: Mutex<u64>,
 }
 
 impl WriteTransaction {
@@ -1112,7 +1130,7 @@ impl WriteTransaction {
                 .manual_compaction
                 .then(|| mem.count_free_pages())
                 .transpose()?,
-            flushed: Mutex::new((0, 0)),
+            flushed: Mutex::new(0),
         })
     }
 
@@ -1324,12 +1342,10 @@ impl WriteTransaction {
 
     fn allocate_savepoint(&self) -> Result<(SavepointId, LocalSavepointId, TransactionGuard)> {
         // Through the guard, so the savepoint's snapshot is held active like any other reader's
-        let (transaction, _) =
-            TransactionGuard::allocate_read(self.transaction_tracker.clone(), &self.mem)?;
-        let (id, local_id) = self
-            .transaction_tracker
-            .allocate_savepoint(transaction.id());
-        Ok((id, local_id, transaction))
+        let tracker = self.transaction_tracker.clone();
+        let (guard, _) = TransactionGuard::allocate_read(tracker, &self.mem, Durability::None)?;
+        let (id, local_id) = self.transaction_tracker.allocate_savepoint(guard.id());
+        Ok((id, local_id, guard))
     }
 
     /// Creates a snapshot of the current database state, which can be used to rollback the database
@@ -1546,8 +1562,7 @@ impl WriteTransaction {
         }
         // A non-durable commit exists only in this process's memory
         if matches!(durability, Durability::None)
-            && (self.mem.concurrency_mode().is_multi_process_writable()
-                || self.mem.incremental_recovery)
+            && self.mem.concurrency_mode().is_multi_process_writable()
         {
             return Err(SetDurabilityError::NonDurableCommitUnsupported);
         }
@@ -1643,16 +1658,39 @@ impl WriteTransaction {
 
     /// Leaves at least `pages` newly allocated pages free for later work in this transaction.
     pub fn reserve(&mut self, pages: usize) -> Result<()> {
-        let allocator = self.page_allocator();
+        let (allocator, layout) = (self.page_allocator(), self.mem.get_layout());
         let mut reserved = Vec::with_capacity(pages);
-        for _ in 0..pages {
+        let taken = (0..pages).try_for_each(|_| {
             let page = allocator.allocate(allocator.get_page_size(), &PageTracker::ignore())?;
             reserved.push(page.get_page_number());
-        }
+            Ok(())
+        });
         for page in reserved {
             allocator.free_if_uncommitted(page, &PageTracker::ignore());
         }
-        Ok(())
+        if taken.as_ref().is_err_and(refused_for_room) {
+            self.mem.rollback_growth(layout)?;
+        }
+        taken
+    }
+
+    // Whether the next durable commit is sure to have room to save this transaction and the
+    // non-durable commits that wait
+    fn next_commit_has_room(&mut self) -> Result<bool> {
+        // A block of several pages counts as that many
+        let taken = self.page_allocator().group_pages();
+        let taken: usize = taken.iter().map(|page| 1 << page.page_order).sum();
+        let freed = self.tables.lock().unwrap().freed_pages.clone();
+        let freed = freed.lock().unwrap().len() + self.mem.unpersisted_data_freed_pages().len();
+        let waiting = self.transaction_tracker.count_pending_non_durable_commits();
+        let fits = waiting < GROUP_COMMITS && taken.max(freed) <= GROUP_PAGES;
+        if !fits || self.mem.count_free_pages()? >= ROOM_FOR_DURABLE_COMMIT as u64 {
+            return Ok(fits);
+        }
+        match self.reserve(ROOM_FOR_DURABLE_COMMIT) {
+            Err(error) if refused_for_room(&error) => Ok(false),
+            reserved => reserved.map(|()| true),
+        }
     }
 
     /// Open the given table
@@ -1831,6 +1869,31 @@ impl WriteTransaction {
         self.commit_with(None)
     }
 
+    /// Commits, and leaves the sync to the next durable commit, which saves both or neither, if
+    /// that one is sure to have room for all that wait. Otherwise this commit syncs, as do one that
+    /// changed a persistent savepoint, one that is prepared and one in a multi-process mode.
+    ///
+    /// Refused for room, the transaction is rolled back, the commits that wait still wait, and the
+    /// database takes writes. Every other error is as with [`Self::commit`].
+    pub fn commit_in_group(mut self) -> Result<SyncedBy, CommitError> {
+        // So that a refusal for room comes before anything is published, also under a limit set
+        // since the transaction began
+        self.post_commit_free = PostCommitFree::Disabled;
+        let open = !self.tables.lock().unwrap().none_open();
+        let may_wait = !(open || self.is_poisoned() || self.prepared.is_some());
+        if may_wait && self.set_durability(Durability::None).is_ok() {
+            // The table roots take the pages a durable commit would find for them, and the room
+            // is asked for once they have
+            self.release_freed()?;
+            (self.tables.lock().unwrap().table_tree).flush_table_root_updates()?;
+            if self.next_commit_has_room()? {
+                return self.commit().map(|()| SyncedBy::NextCommit);
+            }
+        }
+        self.durability = InternalDurability::Immediate;
+        self.commit().map(|()| SyncedBy::ThisCommit)
+    }
+
     /// `commit()`, under `header_lock` where the caller already holds the header lock
     pub(crate) fn commit_with(
         mut self,
@@ -1848,7 +1911,7 @@ impl WriteTransaction {
         // Without the pass after a commit, whose pages a commit takes over, everything a commit
         // can be refused for runs first: a refusal there aborts on drop, as any transaction does
         let pass = self.post_commit_free == PostCommitFree::Enabled;
-        if self.durability == InternalDurability::Immediate && !self.quick_repair && !pass {
+        if self.durability == InternalDurability::Immediate && !pass {
             // A panic past the pages released leaves no allocator state to trust
             let _latch = PanicLatch(self.mem.clone());
             self.prepare_commit(header_lock)?;
@@ -1909,7 +1972,7 @@ impl WriteTransaction {
                     .begun_free
                     .filter(|_| !grew)
                     .map(|f| f.saturating_sub(peak));
-                let freed = self.flushed.lock().unwrap().1;
+                let freed = *self.flushed.lock().unwrap();
                 self.mem.compaction.lock().unwrap().last_commit = (freed, mark);
             }
         }
@@ -1966,15 +2029,11 @@ impl WriteTransaction {
     ) -> Result {
         let mut system_tables = self.system_tables.lock().unwrap();
         let mut freed_table = system_tables.open_system_table(DATA_FREED_TABLE)?;
-        // This transaction's list goes on after the entries written before the commit
-        let mut flushed = self.flushed.lock().unwrap();
-        let own = transaction_id == self.transaction_id;
-        let mut pagination_counter = if own { flushed.0 } else { 0 };
-        if own {
-            flushed.1 += freed_pages
-                .iter()
-                .map(|p| 1u64 << p.page_order)
-                .sum::<u64>();
+        // The list goes on after the entries written before the commit
+        let mut pagination_counter = Self::next_pagination_id(&freed_table.tree, transaction_id)?;
+        if transaction_id == self.transaction_id {
+            let pages = freed_pages.iter().map(|p| 1u64 << p.page_order);
+            *self.flushed.lock().unwrap() += pages.sum::<u64>();
         }
         #[cfg(debug_assertions)]
         let page_allocator = self.page_allocator();
@@ -2005,10 +2064,6 @@ impl WriteTransaction {
 
             pagination_counter += 1;
         }
-        if own {
-            flushed.0 = pagination_counter;
-        }
-
         Ok(())
     }
 
@@ -2264,7 +2319,10 @@ impl WriteTransaction {
             system_tree.finalize_dirty_checksums()?
         };
 
-        if self.mem.incremental_recovery && !self.two_phase_commit {
+        // A savepoint made here can be of a commit that waits, whose pages the check of this one's
+        // trees does not reach: with no list they are synced before the header
+        let savepoint = (self.savepoint_state.lock().unwrap()).has_created_or_deleted();
+        if self.mem.incremental_recovery && !self.two_phase_commit && !savepoint {
             allocator.write_commit_pages(self.transaction_id, [user_root, system_root])?;
         }
         self.prepared = Some((user_root, system_root, savepoint_horizon));
@@ -2794,8 +2852,10 @@ impl WriteTransaction {
         Ok(false)
     }
 
-    /// The low mark of the last commit: the free pages at its start less the most pages it had
-    /// taken and not committed at any moment; `None` when it lengthened the file.
+    /// The low mark of the last commit: the free pages at its start, and those
+    /// [`Self::release_freed`] gave it, less the most pages it had taken and not committed at any
+    /// moment, those a refused [`Self::reserve`] gave back among them; `None` when it lengthened the
+    /// file.
     pub fn last_commit_low_mark(&self) -> Result<Option<u64>> {
         Ok(self.mem.compaction.lock().unwrap().last_commit.1)
     }
@@ -3017,10 +3077,10 @@ impl WriteTransaction {
             // A pending non-durable commit holds its durable commit as read, so none of the pages
             // it freed is due. As a step's release does, this one restarts a pass under way that
             // it opens a lower place for, which no later release would then see.
+            let before = self.mem.count_free_pages()?;
             self.release_freed_pages(RELEASE_PAGES)?;
-            self.begun_free = (self.begun_free.is_some())
-                .then(|| self.mem.count_free_pages())
-                .transpose()?;
+            let released = self.mem.count_free_pages()?.saturating_sub(before);
+            self.begun_free = self.begun_free.map(|free| free + released);
         }
         Ok(())
     }
@@ -3257,7 +3317,7 @@ impl WriteTransaction {
             SYSTEM_FREED_TABLE.name(),
             |system_freed_tree: &mut SystemFreedTree| {
                 let mut pagination_id =
-                    Self::next_system_freed_pagination_id(system_freed_tree, transaction_id)?;
+                    Self::next_pagination_id(system_freed_tree, transaction_id)?;
                 retire_commit_pages(system_freed_tree, transaction_id, retired)?;
                 while !system_freed_pages.lock().unwrap().is_empty() {
                     let chunk_size = 200;
@@ -3291,13 +3351,13 @@ impl WriteTransaction {
         )?;
         // A commit's freed count holds the system tree's pages it stores, as the data pages
         if transaction_id == self.transaction_id {
-            self.flushed.lock().unwrap().1 += freed;
+            *self.flushed.lock().unwrap() += freed;
         }
 
         Ok(stored_pages)
     }
 
-    fn next_system_freed_pagination_id(
+    fn next_pagination_id(
         system_freed_tree: &SystemFreedTree,
         transaction_id: TransactionId,
     ) -> Result<u64> {

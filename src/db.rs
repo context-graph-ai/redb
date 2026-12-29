@@ -12,7 +12,7 @@ use crate::types::{Key, Value};
 use crate::{
     CompactionError, DatabaseError, ReadOnlyTable, ReadableTable, StorageError, TableError,
 };
-use crate::{ReadTransaction, Result, WriteTransaction};
+use crate::{Durability, ReadTransaction, Result, WriteTransaction};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -559,12 +559,14 @@ impl TransactionGuard {
         }
     }
 
-    // Returns a read guard and the data root its registration protects.
+    // Returns a read guard on the newest commit of this durability, and the data root its
+    // registration protects.
     pub(crate) fn allocate_read(
         tracker: Arc<TransactionTracker>,
         mem: &Arc<TransactionalMemory>,
+        durability: Durability,
     ) -> Result<(Self, Option<BtreeHeader>)> {
-        let (id, root) = tracker.register_read_transaction(mem)?;
+        let (id, root) = tracker.register_read_transaction(mem, durability)?;
 
         Ok((Self::new_read(id, tracker, mem), root))
     }
@@ -691,8 +693,8 @@ impl Sealed for ReadOnlyDatabase {}
 impl ReadableDatabase for ReadOnlyDatabase {
     fn begin_read(&self) -> Result<ReadTransaction, TransactionError> {
         self.mem.prove_new_commit()?;
-        let (guard, root) =
-            TransactionGuard::allocate_read(self.transaction_tracker.clone(), &self.mem)?;
+        let tracker = self.transaction_tracker.clone();
+        let (guard, root) = TransactionGuard::allocate_read(tracker, &self.mem, Durability::None)?;
         #[cfg(feature = "logging")]
         debug!("Beginning read transaction id={:?}", guard.id());
 
@@ -848,11 +850,7 @@ impl Sealed for Database {}
 
 impl ReadableDatabase for Database {
     fn begin_read(&self) -> Result<ReadTransaction, TransactionError> {
-        let (guard, root) =
-            TransactionGuard::allocate_read(self.transaction_tracker.clone(), &self.mem)?;
-        #[cfg(feature = "logging")]
-        debug!("Beginning read transaction id={:?}", guard.id());
-        ReadTransaction::new(self.get_memory(), guard, root)
+        self.begin_read_of(Durability::Immediate)
     }
 
     fn cache_stats(&self) -> CacheStats {
@@ -861,6 +859,29 @@ impl ReadableDatabase for Database {
 }
 
 impl Database {
+    /// [`begin_read`](ReadableDatabase::begin_read) on the newest commit, though its sync was left
+    /// to the next one. With [`Builder::set_incremental_recovery`] every other read begins on the
+    /// last durable commit. A crash can take away what this one shows, and a later read then does
+    /// not have it: answer nobody from it before a durable commit has followed.
+    pub fn begin_read_including_non_durable(&self) -> Result<ReadTransaction, TransactionError> {
+        self.begin_read_of(Durability::None)
+    }
+
+    fn begin_read_of(&self, durability: Durability) -> Result<ReadTransaction, TransactionError> {
+        let tracker = self.transaction_tracker.clone();
+        let (guard, root) = TransactionGuard::allocate_read(tracker, &self.mem, durability)?;
+        #[cfg(feature = "logging")]
+        debug!("Beginning read transaction id={:?}", guard.id());
+        ReadTransaction::new(self.get_memory(), guard, root)
+    }
+
+    /// Whether a commit left its sync to the next one, and none has synced since. Without
+    /// [`Builder::set_incremental_recovery`] it can also be true after a durable commit, which then
+    /// frees pages in a non-durable one of its own.
+    pub fn has_pending_non_durable_commit(&self) -> Result<bool, StorageError> {
+        self.mem.pending_non_durable_commit()
+    }
+
     /// Opens the specified file as a redb database.
     /// * if the file does not exist, or is an empty file, a new database will be initialized in it
     /// * if the file is a valid redb database, it will be opened
@@ -1260,12 +1281,16 @@ impl Database {
     fn repair_live_state(&mut self) -> Result<Option<bool>, DatabaseError> {
         match Self::verify_primary_checksums(self.mem.clone()) {
             Ok(true) => {
+                // Until the sweep after a kill is done, the allocator does not say what is free
+                self.mem.recovery_step(usize::MAX)?;
                 let live_allocator_hash = self.mem.allocator_hash();
                 let live_roots = [self.mem.get_data_root(), self.mem.get_system_root()];
                 match Self::rebuild_allocator_state(&self.mem, &|_| {}) {
                     // Only a durable root can be rewritten from here, so a live root whose table
                     // count was recomputed must be rolled back and repaired by the reload below
                     Ok(roots) if roots != live_roots => Ok(None),
+                    // The rebuild does not reach the durable commit's list, which is still in use
+                    Ok(_) if Self::mark_commit_pages(&self.mem)?.is_none() => Ok(None),
                     Ok(_) => Ok(Some(live_allocator_hash == self.mem.allocator_hash())),
                     Err(DatabaseError::Storage(StorageError::Corrupted(_))) => Ok(None),
                     Err(err) => Err(err),
@@ -1768,8 +1793,9 @@ impl Database {
         for page in mem.unpersisted_data_freed_pages() {
             mem.mark_page_allocated(page)?;
         }
+        // A commit that waits can have released pages this table still names: a durable one purges it
         #[cfg(debug_assertions)]
-        {
+        if !mem.pending_non_durable_commit()? {
             Self::check_repaired_allocated_pages_table(system_root, mem.clone())?;
         }
 
@@ -2294,6 +2320,11 @@ fn close_database(
         Some(writer_lock) => {
             // The allocator state saved holds every free page only once the sweep is done
             result = mem.recovery_step(usize::MAX).and_then(|_| {
+                // The commits that wait get a commit of their own, for the save of the allocator
+                // state below may be refused room
+                if mem.pending_non_durable_commit()? {
+                    commit_and_trim(transaction_tracker, mem, Some(writer_lock), None, false)?;
+                }
                 // A valid saved state holds: saving it again would take pages and grow a packed file
                 if (mem.incremental_recovery || mem.manual_compaction)
                     && Database::get_allocator_state_table(mem)?.is_some()
@@ -2318,8 +2349,10 @@ fn close_database(
     // above has synced to the file's latest commit and recorded the allocator state. Without a
     // record, write no header, and leave the file for the next open to recover.
     let writer_lock = writer_lock.filter(|_| recorded);
-    // Refused room, the save leaves the file to the next open's sweep, which loses nothing
-    if result.as_ref().is_err_and(refused_for_room) {
+    // Refused room, the save leaves the file to the next open's sweep, which loses nothing, but a
+    // commit that still waits is lost
+    let still_waits = mem.pending_non_durable_commit().unwrap_or(true);
+    if !still_waits && result.as_ref().is_err_and(refused_for_room) {
         result = Ok(());
     }
 
@@ -2576,9 +2609,10 @@ impl Builder {
     /// Have each commit that is not two-phase list the pages it took, so that an open after a
     /// crash checks those pages alone and opens as fast as after a clean close. Until
     /// [`Database::recovery_step`] has then found the free pages, the file grows to make room.
-    /// [`Durability::None`](crate::Durability::None) is refused while this is set. Defaults to
-    /// `false`. Every open in a multi-process [`ConcurrencyMode`] with it set, read-only ones
-    /// included, is refused.
+    /// A durable commit also lists the pages of the [`Durability::None`](crate::Durability::None)
+    /// commits before it, and until then a read begins on the last durable commit, unless it is
+    /// begun with [`Database::begin_read_including_non_durable`]. Defaults to `false`. Every open
+    /// in a multi-process [`ConcurrencyMode`] with it set, read-only ones included, is refused.
     pub fn set_incremental_recovery(&mut self, enabled: bool) -> &mut Self {
         self.incremental_recovery = enabled;
         self
@@ -2850,8 +2884,9 @@ mod test {
             write.open_table(TABLE).unwrap().insert(0, 0).unwrap();
             write.commit().unwrap();
 
+            let tracker = db.transaction_tracker.clone();
             let (guard, root) =
-                TransactionGuard::allocate_read(db.transaction_tracker.clone(), &db.mem).unwrap();
+                TransactionGuard::allocate_read(tracker, &db.mem, Durability::None).unwrap();
             assert_eq!(
                 guard.id(),
                 db.mem.get_last_committed_transaction_id().unwrap()
@@ -4694,8 +4729,9 @@ mod active_transaction_test {
                 .set_cache_size(0)
                 .open_read_only(tmpfile.path())
                 .unwrap();
+            let tracker = db.transaction_tracker.clone();
             let (guard, root) =
-                TransactionGuard::allocate_read(db.transaction_tracker.clone(), &db.mem).unwrap();
+                TransactionGuard::allocate_read(tracker, &db.mem, Durability::None).unwrap();
 
             for value in 1..4 {
                 let write = writer.begin_write().unwrap();
@@ -4756,8 +4792,9 @@ mod active_transaction_test {
             let cached_bytes = db.cache_stats().used_bytes();
             assert!(cached_bytes > 0);
 
+            let tracker = db.transaction_tracker.clone();
             let (same, _) =
-                TransactionGuard::allocate_read(db.transaction_tracker.clone(), &db.mem).unwrap();
+                TransactionGuard::allocate_read(tracker, &db.mem, Durability::None).unwrap();
             assert_eq!(same.id(), original_id);
             assert_eq!(db.cache_stats().used_bytes(), cached_bytes);
 
@@ -4765,8 +4802,9 @@ mod active_transaction_test {
             write.open_table(TABLE).unwrap().insert(0, 1).unwrap();
             write.commit().unwrap();
 
+            let tracker = db.transaction_tracker.clone();
             let (latest, _) =
-                TransactionGuard::allocate_read(db.transaction_tracker.clone(), &db.mem).unwrap();
+                TransactionGuard::allocate_read(tracker, &db.mem, Durability::None).unwrap();
             assert!(latest.id() > original_id);
             assert_eq!(db.cache_stats().used_bytes(), 0);
             assert_eq!(
@@ -4788,8 +4826,9 @@ mod active_transaction_test {
             );
             let cached_bytes = db.cache_stats().used_bytes();
             assert!(cached_bytes > 0);
+            let tracker = db.transaction_tracker.clone();
             let (repeated, _) =
-                TransactionGuard::allocate_read(db.transaction_tracker.clone(), &db.mem).unwrap();
+                TransactionGuard::allocate_read(tracker, &db.mem, Durability::None).unwrap();
             assert_eq!(repeated.id(), latest.id());
             assert_eq!(db.cache_stats().used_bytes(), cached_bytes);
             assert_eq!(

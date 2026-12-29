@@ -120,7 +120,8 @@ between 1.068 and 1.092. The figures are for that store.
   refused as `StorageError::Corrupted`.
 - `WriteTransaction::reserve(pages)` is new. It allocates that many pages and frees them again
   within the same transaction, so later work in the transaction can reuse them and does not meet a
-  refusal half way. Growth to make the room is subject to the size limit.
+  refusal half way. Growth to make the room is subject to the size limit; refused, it leaves every
+  page free that was free before, and the file as long.
 - `WriteTransaction::release_freed()` is new. While a size limit is set, it gives the transaction
   the pages earlier commits freed that no reader holds, up to `RELEASE_PAGES`, so a write that fits
   in them is served instead of refused; without a limit it does nothing. Call it before writing.
@@ -131,11 +132,11 @@ overrides it. Refusal takes effect only after `set_file_size_limit` is called wi
 transaction that begins while a limit is set does not run the pass that frees pages after
 publication, because that pass commits again and a limit could refuse it.
 
-A durable commit without quick repair that is refused for room before it is published is undone,
-as an abort undoes it, and the error is returned to the caller; the handle stays usable. This holds
-on a database opened with any of the options `set_held_commits_callback`,
-`set_incremental_recovery`, `set_manual_compaction` or `set_file_size_limit`. A database with none
-of them commits as upstream does.
+A durable commit that is refused for room before it is published is undone, as an abort undoes it,
+and the error is returned to the caller; the handle stays usable. This holds on a database opened
+with any of the options `set_held_commits_callback`, `set_incremental_recovery` or
+`set_manual_compaction`, for a transaction that begins while a limit is set, and for every
+`commit_in_group`. Otherwise a commit is as upstream's.
 
 Boundary: a failed write or sync, the header's among them, fails the backend, even when its error
 is of kind `StorageFull`. The commit is then not undone, and the handle refuses writes until the
@@ -270,8 +271,10 @@ pages are found afterwards, a bounded step at a time.
 - A sweep that meets damage returns `StorageError::Corrupted` and does so again on every later call;
   it frees nothing, because pages are freed only after the marking has ended.
 - A clean close finishes the sweep before it saves the free-page map. A close writes no commit when
-  nothing is pending. If the size limit refuses the
-  room that save needs, the close succeeds and leaves the file to the next open's sweep.
+  nothing is pending. Commits that wait for a durable one are made durable before that save, by a
+  commit of their own; if the size limit refuses that one, the close returns the error, and the
+  commits that waited are lost. If it refuses the room that save needs, the close succeeds and
+  leaves the file to the next open's sweep.
 - A reader opened with `open_beside_writer_with_backend` and this option checks each new commit it
   is given by its list before reading it, and falls back to the commit before it in the same way.
   It never moves to a newer commit still marked. Its own `opened_past_damaged_commit()` can answer
@@ -279,9 +282,22 @@ pages are found afterwards, a bounded step at a time.
   writer replaced meanwhile fails the same way, and the answer then stays until the reader checks
   a newer commit, after the writer has closed too. It means damage when the caller knows no writer
   had the file open.
-- `Durability::None` is refused while this option is on. A write transaction does not run the pass
-  that frees pages after publication. The pages of the list of the commit a commit supersedes are
-  freed like the system tables' pages: by a later commit.
+- A durable commit also lists the pages of the `Durability::None` commits before it, which it makes
+  durable. Until then `begin_read` begins on the last durable commit, in this program as beside it,
+  and a kill opens on that one. `Database::begin_read_including_non_durable()` begins on the newest,
+  and `Database::has_pending_non_durable_commit()` says whether one waits.
+- `WriteTransaction::commit_in_group()` makes such a commit, once its own pages are written and 256
+  more are free for the durable commit that is to follow, so that a full file does not refuse that
+  one. Otherwise it syncs, and with it those that wait: where the size limit leaves no such room,
+  where 64 commits or 8,192 pages would wait, and where the transaction changed a persistent
+  savepoint or is prepared. It returns which of the two it did, `SyncedBy`. Refused for room, it
+  leaves the commits that wait as they were, and the handle takes writes. It works without this
+  option too. `Durability::None` keeps no room: a full file can refuse such a commit part way, and
+  then the handle takes no more writes, or the one that is to make it durable.
+- A commit that made or deleted a persistent savepoint writes no list and syncs its pages before its
+  header, since the savepoint can be of a commit that waited.
+- A write transaction does not run the pass that frees pages after publication. The pages of the
+  list of the commit a commit supersedes are freed like the system tables' pages: by a later commit.
 
 Switched on by: `set_incremental_recovery(true)`; it defaults to `false`. Without it none of this
 is done. A commit that is two-phase writes no list, and an open that finds a saved free-page map

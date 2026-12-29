@@ -179,7 +179,7 @@ impl TransactionalMemory {
         let Some(sweep) = slot.as_mut() else {
             return Ok(0);
         };
-        if sweep.failed {
+        if sweep.failed || self.allocator_state_invalidated() {
             return Err(damage());
         }
         let remaining = sweep.step(self, allowance);

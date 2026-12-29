@@ -25,7 +25,7 @@ use crate::tree_store::page_store::layout::DatabaseLayout;
 use crate::tree_store::page_store::region::{Allocators, RegionTracker};
 use crate::tree_store::page_store::{Opening, PageImpl, PageMut, ScopedBorrow, hash128_with_seed};
 use crate::tree_store::{Page, PageNumber, PageTracker};
-use crate::{DatabaseError, Result, StorageBackend, StorageError};
+use crate::{DatabaseError, Durability, Result, StorageBackend, StorageError};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -398,18 +398,26 @@ impl PageAllocator {
         self.mem.get_page_size()
     }
 
-    /// Lists the pages this commit took, the list's own pages among them, for the commit's header
-    /// to name. A commit with more than the longest list writes none.
+    // The pages this transaction took, and those of the non-durable commits before it
+    pub(crate) fn group_pages(&self) -> Vec<PageNumber> {
+        let waiting = self.mem.unpersisted.lock().unwrap();
+        let mut pages: Vec<_> = waiting.pages.iter().copied().collect();
+        for shard in &self.allocated_since_commit.shards {
+            pages.extend(shard.0.lock().unwrap().iter());
+        }
+        pages
+    }
+
+    /// Lists the pages this commit took and those of the non-durable commits before it, which it
+    /// makes durable, the list's own pages among them, for the commit's header to name. A commit
+    /// with more than the longest list writes none.
     pub(crate) fn write_commit_pages(
         &self,
         id: TransactionId,
         roots: [Option<BtreeHeader>; 2],
     ) -> Result {
-        let shards = &self.allocated_since_commit.shards;
-        let count: usize = shards
-            .iter()
-            .map(|shard| shard.0.lock().unwrap().len())
-            .sum();
+        let mut pages = self.group_pages();
+        let count = pages.len();
         let chains = count.div_ceil(super::commit_pages::capacity(self.get_page_size()) - 1);
         if count + chains > super::commit_pages::LONGEST {
             return Ok(());
@@ -420,13 +428,10 @@ impl PageAllocator {
             let next = head.map_or([255; 8], PageNumber::to_le_bytes);
             page.memory_mut()[..8].copy_from_slice(&next);
             head = Some(page.get_page_number());
+            pages.extend(head);
         }
-        let pages = shards.iter().flat_map(|shard| {
-            let pages = shard.0.lock().unwrap();
-            pages.iter().copied().collect::<Vec<_>>()
-        });
         let tie = super::commit_pages::tie(id, roots);
-        super::commit_pages::write(&self.mem, head, pages.collect(), tie)?;
+        super::commit_pages::write(&self.mem, head, pages, tie)?;
         *self.mem.commit_pages.lock().unwrap() = head;
         Ok(())
     }
@@ -1571,18 +1576,23 @@ impl TransactionalMemory {
         Ok((was_clean, changed))
     }
 
-    /// Captures the committed id and data root together, reading the file when a peer may have
-    /// committed. The caller's `header` hold must also cover registering the returned id as active.
-    pub(crate) fn latest_committed_snapshot(
+    /// Captures the id and data root of the newest commit of this durability together, reading the
+    /// file when a peer may have committed. Without page lists that is the newest of all. The
+    /// caller's `header` hold must also cover registering the returned id as active.
+    pub(crate) fn committed_snapshot(
         &self,
         header: &HeaderGuard<'_>,
+        durability: Durability,
     ) -> Result<(TransactionId, Option<BtreeHeader>)> {
         if self.externally_writable() {
             return self.read_snapshot_from_file(header);
         }
         // Local commits can publish their in-memory state without holding the header lock.
         let state = self.state.lock().or_poisoned()?;
-        let slot = state.latest_slot();
+        let slot = match durability {
+            Durability::Immediate if self.incremental_recovery => state.header.primary_slot(),
+            _ => state.latest_slot(),
+        };
         Ok((slot.transaction_id, slot.user_root))
     }
 

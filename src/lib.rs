@@ -97,7 +97,8 @@ pub use table::{
     VacantEntry,
 };
 pub use transactions::{
-    CompactionStep, DatabaseStats, Durability, RELEASE_PAGES, ReadTransaction, WriteTransaction,
+    CompactionStep, DatabaseStats, Durability, RELEASE_PAGES, ReadTransaction, SyncedBy,
+    WriteTransaction,
 };
 pub use tree_store::{AccessGuard, AccessGuardMut, AccessGuardMutInPlace, LentRange, Savepoint};
 pub use types::{Key, MutInPlaceValue, TypeName, Value};

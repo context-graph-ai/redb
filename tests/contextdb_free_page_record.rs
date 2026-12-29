@@ -5,7 +5,7 @@
 
 use redb::{
     Builder, Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    StorageBackend, TableDefinition,
+    StorageBackend, SyncedBy, TableDefinition,
 };
 use std::collections::HashSet;
 use std::fs::File;
@@ -1499,13 +1499,95 @@ impl Recorder {
     }
 }
 
+/// Commits these rows and leaves their sync to the next commit.
+fn commit_rows_in_group(db: &Database, rows: std::ops::RangeInclusive<u64>, version: u64) {
+    let write = db.begin_write().unwrap();
+    {
+        let mut table = write.open_table(ROWS).unwrap();
+        for row in rows {
+            table.insert(row, value(row, version).as_slice()).unwrap();
+        }
+    }
+    assert_eq!(write.commit_in_group().unwrap(), SyncedBy::NextCommit);
+}
+
+/// The commits that end a group: one that four before it left their sync to, which grows the file,
+/// and one with nothing of its own to write.
+fn cut_groups() -> Vec<power_cut::Operation> {
+    let file = RecordingFile::default();
+    let db = engine_options().create_with_backend(file.clone()).unwrap();
+    commit_rows(&db, 1..=300, 1);
+    let mut store = Recorder::new(&file, &db);
+    commit_rows(&db, 1..=50, 2);
+    store.settle(&db);
+    store.commit(
+        &db,
+        "a commit that four before it left their sync to",
+        |db| {
+            for version in 21..=24 {
+                commit_rows_in_group(db, 1..=60 * (version - 20), version);
+            }
+            commit_rows(db, 30..=1500, 25)
+        },
+    );
+    assert!(store.last().grows(), "this commit grows the file");
+    store.commit(
+        &db,
+        "a commit of nothing that four before it left their sync to",
+        |db| {
+            for version in 31..=34 {
+                commit_rows_in_group(db, version..=version + 40, version);
+            }
+            commit(db, |_| ());
+        },
+    );
+    std::mem::forget(db);
+    store.ops
+}
+
+/// A close that makes a group of two durable, on a store that has saved nothing else since a clean
+/// open, so its header still says that the last commit was two-phase.
+fn cut_close_of_a_group() -> power_cut::Operation {
+    let (file, db) = opened_after_a_clean_close();
+    let mut store = Recorder::new(&file, &db);
+    let start = file.mark();
+    let old = store.old.clone();
+    close_with_a_group(db);
+    let after = engine::engine_reader(RecordingFile::from_image(file.image())).unwrap();
+    let after = power_cut::commit_of(&after);
+    let new = power_cut::Commit {
+        ids: *old.ids.end() + 1..=*after.ids.end(),
+        rows: after.rows,
+    };
+    assert_ne!(old.rows, new.rows, "the close keeps the group");
+    store.record("a close with a group that waits", start, new);
+    store.ops.pop().unwrap()
+}
+
+fn opened_after_a_clean_close() -> (RecordingFile, Database) {
+    let file = RecordingFile::default();
+    let db = engine_options().create_with_backend(file.clone()).unwrap();
+    commit_rows(&db, 1..=200, 1);
+    commit_rows(&db, 1..=200, 2);
+    db.close().unwrap();
+    let db = engine_options().create_with_backend(file.clone()).unwrap();
+    (file, db)
+}
+
+fn close_with_a_group(db: Database) {
+    for group in 0..2 {
+        commit_rows_in_group(&db, 1 + 20 * group..=20 + 20 * group, 3 + group);
+    }
+    db.close().unwrap();
+}
+
 /// The commits the power-cut model cuts, each recorded with every event of its file before it:
 /// on one store, an ordinary one-row commit; a commit that grows the file and writes pages
 /// earlier commits wrote; a commit while a reader beside holds a commit; a commit while a read in
-/// the writer's own process holds one; a two-phase commit that
-/// grows the file; a one-phase commit right after it; the close. Then an open of the closed file
-/// and the first commit after it, and a commit while the free-space rebuild after a kill is part
-/// way. All on the engine's options.
+/// the writer's own process holds one; a two-phase commit that grows the file; a one-phase commit
+/// right after it; the close. Then an open of the closed file and the first commit after it, the
+/// commits and the close that end a group, and a commit while the free-space rebuild after a kill is part way. All
+/// on the engine's options.
 fn cut_commits() -> Vec<power_cut::Operation> {
     let held: std::sync::Arc<std::sync::Mutex<Option<u64>>> = Default::default();
     let asked = held.clone();
@@ -1593,6 +1675,9 @@ fn cut_commits() -> Vec<power_cut::Operation> {
     );
     drop(db);
     ops.append(&mut store.ops);
+
+    ops.append(&mut cut_groups());
+    ops.push(cut_close_of_a_group());
 
     // A kill after rows were deleted leaves the rebuild of the free space to the next open.
     let file = RecordingFile::default();
@@ -1751,13 +1836,17 @@ fn threads() -> usize {
 }
 
 /// The commits a store's safety rests on: an ordinary commit, where a reader alone could go back
-/// a commit; each commit that grows the file, where its end can fall inside a page; and the
-/// close, which shrinks the file and leaves it clean.
-const RESTS_ON: [&str; 5] = [
+/// a commit; each commit that grows the file, where its end can fall inside a page; the commits
+/// that others left their sync to, which save all of them or none; and the close, which shrinks the
+/// file and leaves it clean.
+const RESTS_ON: [&str; 8] = [
     "an ordinary one-row commit",
     "a growing commit that reuses freed pages",
     "a two-phase commit that grows the file",
     "a one-phase commit after a two-phase one",
+    "a commit that four before it left their sync to",
+    "a commit of nothing that four before it left their sync to",
+    "a close with a group that waits",
     "the close",
 ];
 
@@ -1864,16 +1953,6 @@ fn reader_cuts(set: power_cut::CutSet) {
     );
 }
 
-fn opened_after_a_clean_close() -> (RecordingFile, Database) {
-    let file = RecordingFile::default();
-    let db = engine_options().create_with_backend(file.clone()).unwrap();
-    commit_rows(&db, 1..=200, 1);
-    commit_rows(&db, 1..=200, 2);
-    db.close().unwrap();
-    let db = engine_options().create_with_backend(file.clone()).unwrap();
-    (file, db)
-}
-
 /// What a kill or a first power cut can leave of the events from `start` on: the file after each of
 /// them, and each header write with only its first or only its last bytes.
 fn first_cuts(file: &RecordingFile, start: usize) -> Vec<Vec<u8>> {
@@ -1929,6 +2008,33 @@ fn cuts_after_a_cut_of(change: impl FnOnce(Database)) {
         wrong.is_empty(),
         "an open after a kill or a power cut may leave a commit behind and use its pages again; after another cut the store opens on the commit that open stood on or on the new one, never on the one left behind:\n{wrong:#?}"
     );
+}
+
+#[test]
+fn a_kill_of_a_close_with_a_group_and_then_a_power_cut_open_on_a_whole_commit() {
+    cuts_after_a_cut_of(close_with_a_group);
+}
+
+#[test]
+fn a_cut_of_a_commit_that_ends_a_group_and_then_a_power_cut_open_on_a_whole_commit() {
+    cuts_after_a_cut_of(|db| {
+        commit_rows_in_group(&db, 1..=100, 3);
+        commit_rows(&db, 50..=150, 4);
+        std::mem::forget(db);
+    });
+}
+
+/// It writes no list, so an open that left it behind would prove it by its roots alone.
+#[test]
+fn a_cut_of_a_commit_with_a_persistent_savepoint_and_then_a_power_cut_open_on_a_whole_commit() {
+    cuts_after_a_cut_of(|db| {
+        commit_rows_in_group(&db, 1..=100, 3);
+        let write = db.begin_write().unwrap();
+        write.persistent_savepoint().unwrap();
+        fill(&write, ROWS, 50..=150, &[4; 200]);
+        write.commit().unwrap();
+        std::mem::forget(db);
+    });
 }
 
 #[test]

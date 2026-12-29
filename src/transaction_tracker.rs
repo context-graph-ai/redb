@@ -2,7 +2,7 @@ use crate::StorageError;
 use crate::error::LockResultExt;
 use crate::sync::{Condvar, Mutex};
 use crate::tree_store::{BtreeHeader, HeaderGuard, TransactionalMemory, WriterLock};
-use crate::{Key, Result, TypeName, Value};
+use crate::{Durability, Key, Result, TypeName, Value};
 use alloc::collections::BTreeSet;
 use alloc::collections::btree_map::BTreeMap;
 use alloc::sync::Arc;
@@ -371,6 +371,10 @@ impl TransactionTracker {
         }
     }
 
+    pub(crate) fn count_pending_non_durable_commits(&self) -> usize {
+        self.state.lock().unwrap().pending_non_durable_commits.len()
+    }
+
     pub(crate) fn is_unprocessed_non_durable_commit(&self, id: TransactionId) -> bool {
         let state = self.state.lock().unwrap();
         state.unprocessed_freed_non_durable_commits.contains(&id)
@@ -497,12 +501,13 @@ impl TransactionTracker {
     pub(crate) fn register_read_transaction(
         &self,
         mem: &TransactionalMemory,
+        durability: Durability,
     ) -> Result<(TransactionId, Option<BtreeHeader>)> {
         let header = mem.lock_header_shared()?;
         // Hold the tracker across snapshot capture and registration so reclamation cannot
         // miss this reader. The header lock also excludes peer commits and local reloads.
         let mut state = self.state.lock().or_poisoned()?;
-        let (id, root) = mem.latest_committed_snapshot(&header)?;
+        let (id, root) = mem.committed_snapshot(&header, durability)?;
         state.add_active_transaction_lock_reference(mem, id, &header)?;
 
         Ok((id, root))

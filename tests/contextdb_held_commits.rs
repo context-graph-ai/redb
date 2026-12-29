@@ -396,51 +396,25 @@ fn incremental_recovery_with_a_multi_process_mode_refuses_to_open() {
     );
 }
 
-/// A program is promised that with the free-page record on, `Durability::None` is refused with
-/// `NonDurableCommitUnsupported` before the transaction does anything, and the store is left as it
-/// was: a commit kept only in this process's memory has no list of its pages in the file for the
-/// next open to prove. The engine's builder without the record accepts it, so the record is what
-/// refuses.
+/// A program is promised that a commit that is not durable is gone after a kill and the durable one
+/// before it whole, with the free-page record on as without it. Without a cache its pages are in
+/// the file by then.
 #[test]
-fn the_free_page_record_refuses_a_commit_that_is_not_durable() {
-    use redb::{Durability, SetDurabilityError};
-    for record in [false, true] {
-        let build = || match record {
-            true => engine::incremental_builder(),
-            false => engine::engine_builder(),
-        };
-        let path = folder(&format!("not-durable-{record}")).join("data");
-        let open = || {
-            build()
-                .create_with_backend(PlainFile::open(&path, Vec::new()))
-                .unwrap()
-        };
-        let db = open();
-        commit_rows(&db, 1..=100, 1);
-        let before = std::fs::read(&path).unwrap();
-        let mut write = db.begin_write().unwrap();
-        let set = write.set_durability(Durability::None);
-        if !record {
-            assert!(
-                set.is_ok(),
-                "without the free-page record a commit that is not durable is accepted: {set:?}"
-            );
-            continue;
+fn a_commit_that_is_not_durable_is_gone_after_a_kill_with_and_without_the_free_page_record() {
+    for mut builder in [engine::engine_builder(), engine::incremental_builder()] {
+        for cache in [0, 1 << 20] {
+            builder.set_cache_size(cache);
+            let file = RecordingFile::default();
+            let db = builder.create_with_backend(file.clone()).unwrap();
+            commit_rows(&db, 1..=100, 1);
+            let mut write = db.begin_write().unwrap();
+            write.set_durability(redb::Durability::None).unwrap();
+            write.open_table(common::ROWS).unwrap().remove(1).unwrap();
+            write.commit().unwrap();
+
+            let killed = RecordingFile::from_image(file.image());
+            let after = builder.create_with_backend(killed).unwrap();
+            assert_eq!(rows_of(&after.begin_read().unwrap()), rows_at(1..=100, 1));
         }
-        assert!(
-            matches!(set, Err(SetDurabilityError::NonDurableCommitUnsupported)),
-            "with the free-page record on, Durability::None is refused: {set:?}"
-        );
-        write.abort().unwrap();
-        assert!(
-            std::fs::read(&path).unwrap() == before,
-            "the refused transaction left the file byte for byte as it was"
-        );
-        drop(db);
-        assert_eq!(
-            rows_of(&open().begin_read().unwrap()),
-            rows_at(1..=100, 1),
-            "every row is kept across a reopen after the refusal"
-        );
     }
 }
